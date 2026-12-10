@@ -1,4 +1,10 @@
 # Changelog
+## [2.7.8] — 2026-12-10
+
+### Fixed
+
+- `/v1/models` now advertises each free model's own upstream entry instead of a stripped `{id, object, owned_by}` stub. `limit.context`, `limit.input`, `limit.output`, `name`, `family`, `capabilities` and `cost` now come straight from the gateway, and `context_length` mirrors `limit.context` for OpenRouter/OpenAI-shaped clients. Previously the context window was dropped entirely, so clients guessed it from the model id and routinely sized the wrong context.
+
 ## [2.7.6] — 2026-11-18
 
 ### Added

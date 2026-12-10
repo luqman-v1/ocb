@@ -979,11 +979,21 @@ async function discoverModels() {
       keep(id);
     }
 
-    const freeItems = kept.map((id) => ({
-      id,
-      object: "model",
-      owned_by: ownedBy.get(String(id).toLowerCase())?.owned_by || "opencode",
-    }));
+    // Advertise the gateway's own entry for each kept id, not a stripped
+    // {id, object, owned_by}. Upstream's /models carries the real per-model
+    // metadata a client sizes its context from — `limit.context`,
+    // `limit.output`, `name`, `family`, `capabilities`, `knowledge`. Re-deriving
+    // any of it here only drifts from upstream, which is exactly why context
+    // windows looked wrong: the bridge dropped the field and clients guessed
+    // from the id. `context_length` mirrors `limit.context` for the
+    // OpenRouter/OpenAI-shaped clients that read that name.
+    const freeItems = kept.map((id) => {
+      const item = ownedBy.get(String(id).toLowerCase()) || {};
+      const entry = { ...item, id, object: "model", owned_by: item.owned_by || "opencode" };
+      const ctx = Number(item?.limit?.context);
+      if (Number.isFinite(ctx) && ctx > 0) entry.context_length = ctx;
+      return entry;
+    });
 
     if (freeItems.length > 0) {
       activeModels = freeItems;
