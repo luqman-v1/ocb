@@ -68,6 +68,14 @@ const SOURCE_TIMEOUT_MS = parseInt(
   process.env.IDENTITY_SOURCE_TIMEOUT_MS || "8000",
   10
 );
+
+// How many source files are read at once. The raw-content host answers some
+// requests with a transient 503 under a wide burst, and one such answer used
+// to drop the tool that file carried.
+const SOURCE_FETCH_CONCURRENCY = parseInt(
+  process.env.IDENTITY_SOURCE_CONCURRENCY || "6",
+  10
+);
 const GATE_REFRESH_COOLDOWN_MS = parseInt(
   process.env.GATE_REFRESH_COOLDOWN_MS || "30000",
   10
@@ -85,6 +93,17 @@ const SOURCE_FILES = Object.freeze({
   sessionId: "packages/schema/src/session-id.ts",
   app: "packages/core/src/app.ts",
   modelRequest: "packages/core/src/session/model-request.ts",
+});
+
+// The flag registry, the per-model tool policy, and the built-in agent
+// catalogue. Together they decide which tools the CLI actually sends: a
+// registration behind a disabled flag is never registered, the policy hides
+// `patch` (or `edit`+`write`) depending on the model, and `subagent`'s
+// description lists the agents the CLI offers.
+const POLICY_FILES = Object.freeze({
+  flags: "packages/schema/src/config/flag.ts",
+  modelPolicy: "packages/core/src/tool/model-policy.ts",
+  agents: "packages/core/src/plugin/agent.ts",
 });
 
 // Every tool the CLI ships is a file in this directory. The list is discovered
@@ -290,23 +309,43 @@ let modelFamilies = {};
 // id → { reasoning: boolean, maxOutput: number|null } from the catalog.
 let modelFacts = {};
 // Model-conditional tool swaps read from the release (see extractToolOverrides).
+// The release's per-model tool policy (see extractModelPolicy).
+let modelPolicy = null;
+// The agents the release offers, appended to `subagent`'s description.
+let agents = [];
 let toolOverrides = null;
 // Tool descriptions the CLI extends at request time (see extractDynamicDescriptions).
 let dynamicDescriptions = null;
 // Tool plugin basenames last seen in the release tree. Seeded with the current
 // set so the first refresh works even if the directory listing fails.
 let knownPlugins = [
+  "artifact",
+  "automation",
+  "cancel",
+  "cd",
+  "classify",
+  "codemode-agents",
+  "codemode-worker",
   "edit",
+  "env-secret",
+  "file-diff",
   "glob",
   "grep",
+  "image-generate",
+  "machine",
+  "mcp-events",
   "mcp-resource",
   "opencode",
   "patch",
   "question",
   "read",
+  "session-interrupt",
+  "session-search",
   "shell",
   "skill",
   "subagent",
+  "todo",
+  "video-generate",
   "webfetch",
   "websearch",
   "write",
@@ -396,9 +435,57 @@ async function fetchJson(url, timeoutMs = HANDSHAKE_TIMEOUT_MS) {
 }
 
 async function fetchText(url, timeoutMs = SOURCE_TIMEOUT_MS) {
-  const res = await proxy.netFetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.text();
+  // A release's source files are read in parallel, and the raw-content host
+  // answers some of those requests with a transient 503 under that load. One
+  // failed read silently dropped the tool it carried (`websearch`, `skill`)
+  // and left the recipe incomplete, so the transient status is retried
+  // before the read is given up on.
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await proxy.netFetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        const error = new Error(`HTTP ${res.status}`);
+        error.status = res.status;
+        // A 404 is a fact about the release; a 503 is a temporary condition.
+        if (res.status === 404) throw error;
+        lastError = error;
+      } else {
+        return await res.text();
+      }
+    } catch (err) {
+      if (err && err.status === 404) throw err;
+      lastError = err;
+    }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+  }
+  throw lastError || new Error("source read failed");
+}
+
+/**
+ * Run an async mapper with a bounded number of in-flight requests.
+ *
+ * The raw-content host answers some requests with a transient 503 when a
+ * release's files are read all at once, which silently dropped the tools
+ * those files carried. Reading in small batches keeps the host's queue short.
+ */
+async function mapWithLimit(items, limit, mapper) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = { status: "fulfilled", value: await mapper(items[index], index) };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  };
+  const workers = [];
+  for (let i = 0; i < Math.min(limit, items.length); i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
 }
 
 /**
@@ -566,6 +653,26 @@ function readStructAt(source, indexOfStruct) {
  *   3. an inline `Schema.Struct({...})` passed as `input:`
  */
 function findInputSchema(source) {
+  // The registration on the wire states which input schema the tool sends.
+  // Reading the first `input:` in the file took the Code Mode variant, whose
+  // schema is a different struct (`CodeModeInput`), and the tool was then
+  // dropped because that struct is not declared in the file.
+  const active = activeRegistration(source);
+  const entry = registrationEntry(active, "input");
+  if (entry) {
+    const inline = entry.match(/^Schema\.Struct\s*\(/);
+    if (inline) {
+      const structAt = source.indexOf("Schema.Struct", source.indexOf(entry));
+      const full = readStructAt(source, structAt);
+      if (full) return full;
+    }
+    const named = entry.match(/^([A-Z][A-Za-z0-9_]*)\b/);
+    if (named) {
+      const resolved = resolveInputAlias(source, named[1]);
+      if (resolved) return resolved;
+    }
+  }
+
   const inlineAt = source.search(/input:\s*Schema\.Struct\s*\(/);
   if (inlineAt >= 0) {
     const structAt = source.indexOf("Schema.Struct", inlineAt);
@@ -575,30 +682,40 @@ function findInputSchema(source) {
 
   const named = source.match(/input:\s*([A-Z][A-Za-z0-9_]*)\b/);
   if (named) {
-    // Follow aliasing: `export const Input = LocationInput` where
-    // `LocationInput` holds the Struct (read.ts does this).
-    let varName = named[1];
-    for (let hop = 0; hop < 3; hop++) {
-      const decl = source.match(
-        new RegExp(`(?:const|export\\s+const)\\s+${varName}\\s*=\\s*(Schema\\.Struct\\s*\\()`)
-      );
-      if (decl) {
-        const structAt = source.indexOf("Schema.Struct", decl.index);
-        const full = readStructAt(source, structAt);
-        if (full) return full;
-      }
-      const alias = source.match(
-        new RegExp(`(?:const|export\\s+const)\\s+${varName}\\s*=\\s*([A-Z][A-Za-z0-9_]*)\\b`)
-      );
-      if (!alias) break;
-      varName = alias[1];
-    }
+    const resolved = resolveInputAlias(source, named[1]);
+    if (resolved) return resolved;
   }
 
   const exportedAt = source.search(/export\s+const\s+Input\s*=\s*Schema\.Struct\s*\(/);
   if (exportedAt >= 0) {
     const structAt = source.indexOf("Schema.Struct", exportedAt);
     return readStructAt(source, structAt);
+  }
+  return null;
+}
+
+/**
+ * Resolve an input schema named by the registration.
+ *
+ * Follows aliasing: `export const Input = LocationInput`, where `LocationInput`
+ * holds the struct, and `const LocationInput = Schema.Struct({ ... })`.
+ */
+function resolveInputAlias(source, varName) {
+  let name = varName;
+  for (let hop = 0; hop < 3; hop++) {
+    const decl = source.match(
+      new RegExp(`(?:const|export\\s+const)\\s+${name}\\s*=\\s*(Schema\\.Struct\\s*\\()`)
+    );
+    if (decl) {
+      const structAt = source.indexOf("Schema.Struct", decl.index);
+      const full = readStructAt(source, structAt);
+      if (full) return full;
+    }
+    const alias = source.match(
+      new RegExp(`(?:const|export\\s+const)\\s+${name}\\s*=\\s*([A-Z][A-Za-z0-9_]*)\\b`)
+    );
+    if (!alias) break;
+    name = alias[1];
   }
   return null;
 }
@@ -773,7 +890,12 @@ function parseFieldSchema(expr, source) {
     schema = { ...schema, type: "integer", exclusiveMinimum: 0 };
   } else if (/\bNonNegativeInt\b/.test(core)) {
     schema = { ...schema, type: "integer", minimum: 0 };
-  } else if (/Schema\.(?:Int|Number|Finite)\b/.test(core)) {
+  } else if (/Schema\.Int\b/.test(core)) {
+    // `Schema.Int` is an integer, and the CLI's own JSON Schema says
+    // `"type": "integer"`. Folding it into `number` produced a schema the
+    // CLI never sends (`read`'s `offset`).
+    schema = { ...schema, type: "integer" };
+  } else if (/Schema\.(?:Number|Finite)\b/.test(core)) {
     schema = { ...schema, type: "number" };
   } else if (/\bSession[A-Za-z]*\.ID\b/.test(core) || /\bSessionID\b/.test(core)) {
     schema = { ...schema, type: "string", pattern: "^ses" };
@@ -957,6 +1079,278 @@ function structFields(structName, corpus) {
 }
 
 /**
+ * The registration that puts a tool on the wire.
+ *
+ * Upstream registers a tool twice: once for Code Mode (`options.codemode` is
+ * an object) and once for the direct wire (`options.codemode === false`). Only
+ * the second one reaches the model directly, and it is the one whose
+ * description and input schema the CLI puts on the wire. Reading the first
+ * match in the file picked the Code Mode variant — a different description and
+ * a different input schema — and `shell` was lost entirely, because the Code
+ * Mode block's input is `CodeModeInput` rather than `Input`.
+ */
+function activeRegistration(source) {
+  for (const block of registrationBlocks(source)) {
+    if (!/codemode:\s*false/.test(block.body)) continue;
+    return block;
+  }
+  return null;
+}
+
+/** A top-level `key: value` entry of a registration block. */
+function registrationEntry(block, key) {
+  if (!block) return null;
+  const body = String(block.body || "").trim();
+  const inner = body.startsWith("{") && body.endsWith("}") ? body.slice(1, -1) : body;
+  for (const part of splitTopLevel(inner)) {
+    const m = part.match(new RegExp(`^${key}\\s*:\\s*([\\s\\S]+)$`));
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Read one expression from `source` at `i`.
+ *
+ * The three forms a description builder uses: an array literal (optionally
+ * followed by `.join(...)`), a call, and a string literal.
+ */
+function readDescriptionExpression(source, i) {
+  let at = i;
+  while (at < source.length && /\s/.test(source[at])) at++;
+  const ch = source[at];
+  if (ch === "(") {
+    // A parenthesised expression: the conditional upstream wraps a spread in.
+    const group = readBalanced(source, at);
+    if (!group) return null;
+    const inner = readDescriptionTernary(source, at + 1);
+    if (!inner) return null;
+    return { ...inner, start: at, end: at + group.length };
+  }
+  if (ch === "[") {
+    const arr = readBalanced(source, at);
+    if (!arr) return null;
+    // The array ends at its closing bracket, and the `.join(...)` that may
+    // follow is a separate expression. The element scan stops at the bracket;
+    // the expression itself continues past the join, so a conditional that
+    // selects between two joined arrays can still find its `:`.
+    const arrayEnd = at + arr.length;
+    let end = arrayEnd;
+    let joiner = " ";
+    const join = source.slice(arrayEnd).match(/^\s*\.join\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\)/);
+    if (join) {
+      joiner = (join[1] !== undefined ? join[1] : join[2]).replace(/\\n/g, "\n");
+      end += join[0].length;
+    }
+    return { kind: "array", start: at, end, arrayEnd, joiner };
+  }
+  if (ch === '"' || ch === "'" || ch === "`") {
+    const m = source.slice(at).match(/^(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/);
+    if (!m) return null;
+    return { kind: "literal", start: at, end: at + m[0].length, text: m[0] };
+  }
+  const id = source.slice(at).match(/^[A-Za-z_$][\w$]*/);
+  if (!id) return null;
+  let end = at + id[0].length;
+  let probe = end;
+  while (probe < source.length && /\s/.test(source[probe])) probe++;
+  if (source[probe] === "(") {
+    const args = readBalanced(source, probe);
+    if (!args) return null;
+    end = probe + args.length;
+    return { kind: "call", start: at, end, text: `${id[0]}${args}` };
+  }
+  return { kind: "identifier", start: at, end, text: id[0] };
+}
+
+/**
+ * Read an expression that may be a `cond ? a : b` conditional.
+ */
+function readDescriptionTernary(source, i) {
+  const cond = readDescriptionExpression(source, i);
+  if (!cond) return null;
+  let probe = cond.end;
+  while (probe < source.length && /\s/.test(source[probe])) probe++;
+  if (source[probe] !== "?") return cond;
+  const whenTrue = readDescriptionExpression(source, probe + 1);
+  if (!whenTrue) return null;
+  let colon = whenTrue.end;
+  while (colon < source.length && /\s/.test(source[colon])) colon++;
+  if (source[colon] !== ":") return null;
+  const whenFalse = readDescriptionExpression(source, colon + 1);
+  if (!whenFalse) return null;
+  return { kind: "ternary", cond, whenTrue, whenFalse, start: cond.start, end: whenFalse.end };
+}
+
+
+/** Evaluate a description expression into its string parts and its joiner. */
+function evaluateDescriptionNode(source, node, env) {
+  if (!node) return null;
+  if (node.kind === "literal") {
+    const raw = node.text.slice(1, -1);
+    return { parts: [interpolateTemplate(unescapeLiteral(raw), env)], joiner: "" };
+  }
+  if (node.kind === "identifier") {
+    // A bare identifier in a description array is a value upstream computed
+    // (`shell`), so it contributes its text when it is known.
+    const value = env[node.text];
+    return { parts: value === undefined ? [] : [String(value)], joiner: "" };
+  }
+  if (node.kind === "call") {
+    const call = node.text.match(/^([A-Za-z_$][\w$]*)\(([\s\S]*)\)$/);
+    if (!call) return { parts: [], joiner: "" };
+    const built = evaluateDescriptionCall(source, call[1], call[2], env);
+    return { parts: built === null ? [] : [built], joiner: "" };
+  }
+  if (node.kind === "array") {
+    return {
+      parts: evaluateDescriptionArray(source, node.start, node.arrayEnd ?? node.end, env),
+      joiner: node.joiner,
+    };
+  }
+  if (node.kind === "ternary") {
+    const pick = evaluateDescriptionCondition(node.cond, env) ? node.whenTrue : node.whenFalse;
+    return evaluateDescriptionNode(source, pick, env);
+  }
+  return { parts: [], joiner: "" };
+}
+
+/** The parts of an array literal, in order. */
+function evaluateDescriptionArray(source, start, end, env) {
+  const parts = [];
+  let i = start + 1;
+  // The scan stops at the array's closing bracket, not at the end of the
+  // expression that follows it (a `.join(...)`).
+  const limit = end;
+  while (i < limit) {
+    while (i < limit && (/\s/.test(source[i]) || source[i] === ",")) i++;
+    // A line comment inside the array is not an element. Upstream marks the
+    // Code Mode branch with one (`// Code Mode has no timeout or background
+    // parameter.`), and stopping there dropped every element after it.
+    if (source.startsWith("//", i)) {
+      const newline = source.indexOf("\n", i);
+      if (newline < 0 || newline >= limit) break;
+      i = newline + 1;
+      continue;
+    }
+    if (source.startsWith("/*", i)) {
+      const close = source.indexOf("*/", i);
+      if (close < 0) break;
+      i = close + 2;
+      continue;
+    }
+    if (i >= limit) break;
+    const spread = source.startsWith("...", i);
+    if (spread) i += 3;
+    const node = readDescriptionTernary(source, i);
+    if (!node) break;
+    const evaluated = evaluateDescriptionNode(source, node, env);
+    if (evaluated) parts.push(...evaluated.parts);
+    i = node.end;
+  }
+  return parts;
+}
+
+/** The truthiness of a description builder's condition. */
+function evaluateDescriptionCondition(node, env) {
+  if (!node) return false;
+  if (node.kind === "identifier") return Boolean(env[node.text]);
+  if (node.kind === "literal") return node.text !== '""' && node.text !== "''";
+  return false;
+}
+
+/**
+ * Resolve one argument of a description builder.
+ *
+ * A literal argument is taken as written. An identifier names a value upstream
+ * computed (a shell name, a mode flag); it is resolved from the environment
+ * the caller provided, which carries the platform and the default shell.
+ */
+function resolveDescriptionArg(raw, param, env) {
+  if (!raw) return undefined;
+  const text = String(raw).trim();
+  if (text === "true") return true;
+  if (text === "false") return false;
+  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+  const literal = text.match(/^"((?:[^"\\]|\\.)*)"$/);
+  if (literal) return unescapeLiteral(literal[1]);
+  if (env[text] !== undefined) return env[text];
+  if (param && env[param] !== undefined) return env[param];
+  return undefined;
+}
+
+/**
+ * Evaluate a description builder call: `description(false)`,
+ * `description(shellName)`, `description(full, repl)`.
+ *
+ * Upstream builds several tool descriptions with a parameterised arrow
+ * function, one variant for the direct wire and one for Code Mode. Reading the
+ * literal array took whichever branch came first, so the wire carried the
+ * Code Mode text (or none at all) instead of the text the CLI sends.
+ */
+function evaluateDescriptionCall(source, fnName, argsText, vars) {
+  const decl = source.match(
+    new RegExp(`(?:const|export\\s+const)\\s+${fnName}\\s*=\\s*\\(([^)]*)\\)\\s*=>`)
+  );
+  if (!decl) return null;
+  const params = decl[1]
+    .split(",")
+    .map((p) => p.trim().split(/[:=]/)[0].trim().replace(/\?$/, ""))
+    .filter(Boolean);
+  const env = { ...vars };
+  const args = String(argsText || "")
+    .split(",")
+    .map((a) => a.trim())
+    .filter((a) => a.length > 0);
+  params.forEach((param, i) => {
+    const value = resolveDescriptionArg(args[i], param, env);
+    // An argument upstream did not pass keeps the value the extractor already
+    // knows (the shell name). Overwriting it with `undefined` left the
+    // description with a literal `${shell}`.
+    if (value !== undefined) env[param] = value;
+  });
+  const body = readDescriptionTernary(source, decl.index + decl[0].length);
+  if (!body) return null;
+  const evaluated = evaluateDescriptionNode(source, body, env);
+  if (!evaluated) return null;
+  return evaluated.parts.join(evaluated.joiner);
+}
+
+/**
+ * The flag that gates a registration, if any.
+ *
+ * Upstream registers some tools only when a flag is on: `todo` and
+ * `env_secrets` are opt-in, `full_codemode` is off in a release build, and the
+ * SQLite-backed search tools follow `sqlite_fts`. The registration is
+ * preceded by an early return that tests the flag, so the gate is read from
+ * the source rather than guessed from a tool name.
+ */
+function flagGateBetween(source, from, to) {
+  // The guard sits inside the same `transform` callback, right before the
+  // registration. Searching the whole file would pick up an unrelated early
+  // return, so the window starts at the callback that owns the registration
+  // and ends where the registration begins.
+  const transformAt = source.lastIndexOf(".transform(", from);
+  const start = transformAt >= 0 ? transformAt : Math.max(0, from - 1500);
+  const window = source.slice(start, from);
+  const guards = [...window.matchAll(/if\s*\(([\s\S]{0,160}?)\)\s*return/g)];
+  if (guards.length === 0) return null;
+  const condition = guards[guards.length - 1][1];
+  const current = condition.match(/flags\.current\(\)\.([a-z_]+)\.enabled/);
+  if (current) return current[1];
+  const flagCall = condition.match(/Flag\.enabled\(\s*"([a-z_]+)"\s*\)/);
+  if (flagCall) return flagCall[1];
+  const local = condition.match(/!\s*([a-z_$][\w$]*)\(\s*\)/);
+  if (local) {
+    const closure = source.match(
+      new RegExp(`const\\s+${local[1]}\\s*=\\s*(?:\\(\\)\\s*=>\\s*)?flags\\.current\\(\\)\\.([a-z_]+)\\.enabled`)
+    );
+    if (closure) return closure[1];
+  }
+  return null;
+}
+
+/**
  * Extract a single tool's wire definition (`description` + JSON Schema `parameters`)
  * directly from its TypeScript plugin source (`read.ts` or `shell.ts`).
  */
@@ -987,43 +1381,60 @@ function extractToolFromSource(source, fallbackName) {
   // it was not given, so it reports the reference and the refresh fetches it.
   const txtImport = source.match(/import\s+([A-Za-z_$][\w$]*)\s+from\s+"(\.\.?\/[^"]+\.txt)"/);
 
-  // 1. Tool description. Three upstream forms:
-  //    (a) array literal (optionally inside an arrow fn) joined with " " or "\n"
-  //    (b) exported template/string literal
-  //    (c) a `description` key inside `editor.add({ ... })`
+  // 1. Tool description. The wire text comes from the registration that is
+  //    actually on the wire (`options: { codemode: false }`). Upstream now
+  //    builds most descriptions with a parameterised builder, so the literal
+  //    array is not the text the CLI sends: `read` has one variant for the
+  //    direct wire and another for Code Mode, and `shell` names the shell it
+  //    resolved. Read the registration's `description` entry first, then fall
+  //    back to the exported literal.
   let description = null;
-  const builderMatch = source.match(
-    /const\s+description\s*=\s*(?:\([^)]*\)\s*=>\s*)?\[([\s\S]*?)\]\.join\(\s*(?:"([^"]*)"|'([^']*)')\s*\)/m
-  );
-  const litRe = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g;
-  if (builderMatch) {
-    // Groups are the joiner's *contents* (`" "` gives ` `, `"\n"` gives `\n`).
-    const rawJoiner = builderMatch[2] !== undefined ? builderMatch[2] : builderMatch[3];
-    const joiner = String(rawJoiner === undefined ? " " : rawJoiner).replace(/\\n/g, "\n");
-    const parts = [];
-    let lm;
-    while ((lm = litRe.exec(builderMatch[1])) !== null) {
-      const raw =
-        lm[1] !== undefined
-          ? unescapeLiteral(lm[1])
-          : interpolateTemplate(unescapeLiteral(lm[2] !== undefined ? lm[2] : lm[3] || ""), vars);
-      // An empty literal is a deliberate blank line in the joined description
-      // (`skill` separates its paragraphs that way); dropping it shortened the
-      // text by one newline against the CLI's.
-      parts.push(raw);
+  const active = activeRegistration(source);
+  const descExpr = registrationEntry(active, "description");
+  if (descExpr) {
+    const call = descExpr.match(/^([A-Za-z_$][\w$]*)\(([\s\S]*)\)$/);
+    if (call) {
+      const built = evaluateDescriptionCall(source, call[1], call[2], vars);
+      if (built && built.length >= 20) description = built;
+    } else if (descExpr.length >= 20) {
+      const literal = readStringLiteral(descExpr);
+      if (literal !== null) description = interpolateTemplate(literal, vars);
     }
-    if (parts.length > 0) description = parts.join(joiner);
-  } else {
-    // Multi-line template literal. The closing backtick must be an *unescaped*
-    // one: a description that quotes code (`` \`multiple: true\` ``) contains
-    // escaped backticks, and a lazy match stopped at the first of those.
-    const tpl = source.match(/export\s+const\s+description\s*=\s*`((?:[^`\\]|\\.)*)`/s);
-    if (tpl) description = interpolateTemplate(unescapeLiteral(tpl[1]), vars);
-    else {
-      const dq = source.match(/export\s+const\s+description\s*=\s*"((?:[^"\\]|\\.)*)"/m);
-      const sq = source.match(/export\s+const\s+description\s*=\s*'((?:[^'\\]|\\.)*)'/m);
-      if (dq) description = unescapeLiteral(dq[1]);
-      else if (sq) description = interpolateTemplate(unescapeLiteral(sq[1]), vars);
+  }
+  if (!description || description.length < 20) {
+    const builderMatch = source.match(
+      /const\s+description\s*=\s*(?:\([^)]*\)\s*=>\s*)?\[([\s\S]*?)\]\.join\(\s*(?:"([^"]*)"|'([^']*)')\s*\)/m
+    );
+    const litRe = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g;
+    if (builderMatch) {
+      // Groups are the joiner's *contents* (`" "` gives ` `, `"\n"` gives `\n`).
+      const rawJoiner = builderMatch[2] !== undefined ? builderMatch[2] : builderMatch[3];
+      const joiner = String(rawJoiner === undefined ? " " : rawJoiner).replace(/\\n/g, "\n");
+      const parts = [];
+      let lm;
+      while ((lm = litRe.exec(builderMatch[1])) !== null) {
+        const raw =
+          lm[1] !== undefined
+            ? unescapeLiteral(lm[1])
+            : interpolateTemplate(unescapeLiteral(lm[2] !== undefined ? lm[2] : lm[3] || ""), vars);
+        // An empty literal is a deliberate blank line in the joined description
+        // (`skill` separates its paragraphs that way); dropping it shortened the
+        // text by one newline against the CLI's.
+        parts.push(raw);
+      }
+      if (parts.length > 0) description = parts.join(joiner);
+    } else {
+      // Multi-line template literal. The closing backtick must be an *unescaped*
+      // one: a description that quotes code (`` \`multiple: true\` ``) contains
+      // escaped backticks, and a lazy match stopped at the first of those.
+      const tpl = source.match(/export\s+const\s+description\s*=\s*`((?:[^`\\]|\\.)*)`/s);
+      if (tpl) description = interpolateTemplate(unescapeLiteral(tpl[1]), vars);
+      else {
+        const dq = source.match(/export\s+const\s+description\s*=\s*"((?:[^"\\]|\\.)*)"/m);
+        const sq = source.match(/export\s+const\s+description\s*=\s*'((?:[^'\\]|\\.)*)'/m);
+        if (dq) description = unescapeLiteral(dq[1]);
+        else if (sq) description = interpolateTemplate(unescapeLiteral(sq[1]), vars);
+      }
     }
   }
   if (!description || description.length < 20) {
@@ -1402,6 +1813,96 @@ function extractToolOverrides(files = {}) {
 }
 
 /**
+ * Which flags are on in a release build.
+ *
+ * Upstream's flag registry states which flags default to on: everything is
+ * on in a local or dev build and off in a release, except the opt-in-only
+ * flags, which are off everywhere unless named explicitly. The bridge speaks
+ * to the released gateway, so it follows the release rules: `todo` and
+ * `env_secrets` are off, and so is `full_codemode`.
+ */
+function extractEnabledFlags(files = {}) {
+  const registry = files.flags;
+  if (typeof registry !== "string") return null;
+  const optIn = registry.match(/optInOnly[^=]*=\s*new Set\(\[([^\]]*)\]\)/);
+  const optInKeys = optIn
+    ? [...optIn[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1])
+    : [];
+  const localOnly = registry.match(/localOnly[^=]*=\s*new Set\(\[([^\]]*)\]\)/);
+  const localOnlyKeys = localOnly
+    ? [...localOnly[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1])
+    : [];
+  const keys = [...registry.matchAll(/^\s{2}([a-z_]+):/gm)].map((m) => m[1]);
+  if (keys.length === 0) return null;
+  // A release build has every flag off: the registry says flags default to on
+  // in a local or dev build and off in a release, and the opt-in-only flags
+  // need to be named explicitly, which this bridge never does. So a
+  // registration behind any of them never happens in the released CLI.
+  const enabled = {};
+  for (const key of keys) enabled[key] = false;
+  return { enabled, optInOnly: optInKeys, localOnly: localOnlyKeys };
+}
+
+/**
+ * The tools upstream hides for a model, read from the release's policy.
+ *
+ * `tool/model-policy.ts` states the rule: a GPT-5-or-newer model (except
+ * `oss` and `gpt-4`) edits with `patch` and loses `edit` and `write`; every
+ * other model keeps `edit` and `write` and loses `patch`. The rule is read
+ * from the release so a change upstream travels with it.
+ */
+function extractModelPolicy(files = {}) {
+  const policy = files.modelPolicy;
+  if (typeof policy !== "string") return null;
+  const patchBranch = policy.match(/usesPatch\([^)]*\)\s*\?\s*\[([^\]]*)\]\s*:\s*\[([^\]]*)\]/);
+  if (!patchBranch) return null;
+  const names = (text) => [...text.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+  const patchModels = names(patchBranch[1]);
+  const otherModels = names(patchBranch[2]);
+  const uses = policy.match(/id\.includes\(\s*"([^"]+)"\s*\)/);
+  const excludes = [...policy.matchAll(/!?\w*\.includes\(\s*"([^"]+)"\s*\)/g)]
+    .map((m) => m[1])
+    .filter((n) => !uses || n !== uses[1]);
+  return {
+    patchModels,
+    otherModels,
+    modelMarker: uses ? uses[1] : null,
+    excludedMarkers: excludes,
+  };
+}
+
+/**
+ * The agents the CLI offers, read from the release's agent plugin.
+ *
+ * `subagent`'s description ends with the list of agents a child session may
+ * be started with. The bridge has no child sessions, so it sends the list the
+ * release defines — the same text the CLI sends.
+ */
+function extractAgents(files = {}) {
+  const agents = files.agents;
+  if (typeof agents !== "string") return null;
+  const out = [];
+  const re = /editor\.update\(Agent\.ID\.make\("([a-z_-]+)"\)\s*,\s*\(item\)\s*=>\s*\{([\s\S]{0,1600}?)\n\s{6}\}\)/g;
+  let m;
+  while ((m = re.exec(agents)) !== null) {
+    const body = m[2];
+    // The description is a string literal, which upstream writes with either
+    // quote style. A single-quoted one contains apostrophes and reads as one
+    // literal, so it is read before the double-quoted form.
+    const desc = body.match(/item\.description\s*=\s*'((?:[^'\\]|\\.)*)'/);
+    const alt = desc ? null : body.match(/item\.description\s*=\s*"((?:[^"\\]|\\.)*)"/);
+    if (!desc && !alt) continue;
+    const mode = body.match(/item\.mode\s*=\s*"([a-z]+)"/);
+    if (mode && mode[1] !== "subagent") continue;
+    out.push({ id: m[1], description: unescapeLiteral(desc ? desc[1] : alt[1]) });
+  }
+  if (out.length === 0) return null;
+  // The CLI lists the agents sorted by id.
+  out.sort((a, b) => a.id.localeCompare(b.id));
+  return out;
+}
+
+/**
  * Extract session ID, User-Agent template, headers, and tool schemas from
  * upstream source files.
  */
@@ -1516,17 +2017,23 @@ function extractRecipe(files = {}) {
   if (typeof files.codemode === "string") {
     const cm = files.codemode.match(/name:\s*"(execute)"[\s\S]{0,200}?input:\s*([A-Za-z0-9_.]+)/);
     if (cm) {
-      const cmDesc = files.codemode.match(/const\s+description\s*=\s*\[([\s\S]*?)\]\.join\(\s*"([^"]*)"\s*\)/);
-      let description = "Call tools through `tools` using exact paths and signatures from the catalog.";
-      if (cmDesc) {
-        const parts = [];
-        for (const m of cmDesc[1].matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g)) {
-          parts.push(unescapeLiteral(m[1] !== undefined ? m[1] : m[2]));
+      // The Code Mode description is a builder with two flags: `full` adds
+      // the file-writing Code Mode, `repl` adds the persistent REPL. The CLI
+      // sends the plain variant, so both are false.
+      let description = evaluateDescriptionCall(files.codemode, "description", "false, false", {});
+      if (!description || description.length < 20) {
+        const cmDesc = files.codemode.match(/const\s+description\s*=\s*\[([\s\S]*?)\]\.join\(\s*"([^"]*)"\s*\)/);
+        description = "Call tools through `tools` using exact paths and signatures from the catalog.";
+        if (cmDesc) {
+          const parts = [];
+          for (const m of cmDesc[1].matchAll(/'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g)) {
+            parts.push(unescapeLiteral(m[1] !== undefined ? m[1] : m[2]));
+          }
+          // `cmDesc[2]` is the join argument's contents, already without the
+          // surrounding quotes (`[^"]*`), so it is unescaped as-is.
+          const joiner = unescapeLiteral(cmDesc[2]);
+          if (parts.length > 0) description = parts.join(joiner);
         }
-        // `cmDesc[2]` is the join argument's contents, already without the
-        // surrounding quotes (`[^"]*`), so it is unescaped as-is.
-        const joiner = unescapeLiteral(cmDesc[2]);
-        if (parts.length > 0) description = parts.join(joiner);
       }
       // `{ code: string }` with no field description: the guidance lives in the
       // tool description, and the CLI does not annotate the field.
@@ -1541,22 +2048,42 @@ function extractRecipe(files = {}) {
       };
     }
   }
+  // A registration behind a flag that is off in a release build never
+  // happens upstream, so the tool is not on the wire either: `todowrite`
+  // (`todo`), `request_secret` (`env_secrets`) and `cancel` (`full_codemode`)
+  // are all off in the released CLI.
+  const flags = extractEnabledFlags(files);
+  const disabledTools = new Set();
+  for (const key of toolKeys) {
+    const source = files[key];
+    if (typeof source !== "string") continue;
+    const block = activeRegistration(source);
+    if (!block) continue;
+    const gate = flagGateBetween(source, block.index, block.index + block.body.length);
+    if (gate && flags && flags.enabled[gate] === false) {
+      const literal = (block.body.match(/name:\s*"([a-z][a-z0-9_-]*)"/i) || [])[1];
+      const exported = (source.match(/export\s+const\s+name\s*=\s*"([a-z][a-z0-9_-]*)"/i) || [])[1];
+      const shorthand = /^\s*name\s*,/m.test(block.body) || /name:\s*name\b/.test(block.body);
+      const name = literal || (shorthand ? exported : null);
+      if (name) disabledTools.add(name);
+    }
+  }
   for (const key of toolKeys) {
     // No filename fallback: a file that registers its tools by literal (or that
     // exposes none at all) must not be recorded under its own filename. That is
     // how `mcp-resource` used to end up in the profile as a tool name.
     const def = extractToolFromSource(files[key], null);
-    if (def) {
-      extractedTools[def.name] = {
-        description: def.description,
-        parameters: def.parameters,
-      };
-    }
+    if (!def) continue;
+    if (disabledTools.has(def.name)) continue;
+    extractedTools[def.name] = {
+      description: def.description,
+      parameters: def.parameters,
+    };
   }
   if (Object.keys(extractedTools).length > 0) {
     out.tools = extractedTools;
   }
-  const toolNames = extractToolNames(files);
+  const toolNames = extractToolNames(files).filter((n) => !disabledTools.has(n));
   // `execute` is the code-mode dispatcher itself: always on the wire when code
   // mode is enabled, even though it carries no `codemode: false` flag.
   if (Object.keys(extractedTools).includes("execute") && !toolNames.includes("execute")) {
@@ -1568,6 +2095,14 @@ function extractRecipe(files = {}) {
   const overrides = extractToolOverrides(files);
   if (overrides) {
     out.toolOverrides = overrides;
+  }
+  const policy = extractModelPolicy(files);
+  if (policy) {
+    out.modelPolicy = policy;
+  }
+  const agents = extractAgents(files);
+  if (agents) {
+    out.agents = agents;
   }
   const dynamicDescriptions = extractDynamicDescriptions(files);
   if (dynamicDescriptions) {
@@ -1683,6 +2218,20 @@ function applyRecipe(update = {}, tag = null) {
     if (stableStringify(update.toolOverrides) !== stableStringify(toolOverrides)) {
       toolOverrides = update.toolOverrides;
       changed.push("toolOverrides");
+    }
+  }
+
+  if (update.modelPolicy && typeof update.modelPolicy === "object") {
+    if (stableStringify(update.modelPolicy) !== stableStringify(modelPolicy)) {
+      modelPolicy = update.modelPolicy;
+      changed.push("modelPolicy");
+    }
+  }
+
+  if (Array.isArray(update.agents)) {
+    if (stableStringify(update.agents) !== stableStringify(agents)) {
+      agents = update.agents;
+      changed.push("agents");
     }
   }
 
@@ -1898,17 +2447,26 @@ async function refresh({ force = false, recheck = false } = {}) {
           pluginFiles[`tool:${name}`] = `${PLUGIN_DIR}/${name}.ts`;
         }
 
-        const settled = await Promise.allSettled(
-          Object.entries({ ...SOURCE_FILES, ...pluginFiles }).map(async ([key, filePath]) => [
-            key,
-            await fetchText(`${SOURCE_BASE}/${ref}/${filePath}`, SOURCE_TIMEOUT_MS),
-          ])
+        const settled = await mapWithLimit(
+          Object.entries({ ...SOURCE_FILES, ...POLICY_FILES, ...pluginFiles }),
+          SOURCE_FETCH_CONCURRENCY,
+          async ([key, filePath]) => [key, await fetchText(`${SOURCE_BASE}/${ref}/${filePath}`, SOURCE_TIMEOUT_MS)]
         );
         const fetchedFiles = {};
+        // A file upstream removed (404) is a fact about the release, not a
+        // failed read; it must not block the profile from being adopted. A
+        // transient status (503 from the raw-content host under parallel
+        // load) says nothing about the release and must not be adopted.
+        let failedTransiently = false;
         for (const item of settled) {
           if (item.status === "fulfilled") {
             fetchedFiles[item.value[0]] = item.value[1];
             sourceRead = true;
+          } else if (!(item.reason && item.reason.status === 404)) {
+            // Upstream removed the file (404): the release simply has no such
+            // tool, which is a fact about the release. Any other status is
+            // transient and says nothing about the release.
+            failedTransiently = true;
           }
         }
         // Cross-file schema references. `read.ts` writes
@@ -1934,11 +2492,10 @@ async function refresh({ force = false, recheck = false } = {}) {
           }
         }
         if (refFiles.size > 0) {
-          const refSettled = await Promise.allSettled(
-            [...refFiles.entries()].map(async ([key, filePath]) => [
-              key,
-              await fetchText(`${SOURCE_BASE}/${ref}/${filePath}`, SOURCE_TIMEOUT_MS),
-            ])
+          const refSettled = await mapWithLimit(
+            [...refFiles.entries()],
+            SOURCE_FETCH_CONCURRENCY,
+            async ([key, filePath]) => [key, await fetchText(`${SOURCE_BASE}/${ref}/${filePath}`, SOURCE_TIMEOUT_MS)]
           );
           for (const item of refSettled) {
             if (item.status === "fulfilled") fetchedFiles[item.value[0]] = item.value[1];
@@ -1957,13 +2514,15 @@ async function refresh({ force = false, recheck = false } = {}) {
           }
         }
         if (txtRefs.length > 0) {
-          const txtSettled = await Promise.allSettled(
-            txtRefs.map(async (t) => {
+          const txtSettled = await mapWithLimit(
+            txtRefs,
+            SOURCE_FETCH_CONCURRENCY,
+            async (t) => {
               const dir = PLUGIN_DIR;
               // `../patch.txt` is relative to the plugin directory.
               const resolved = new URL(t.file, `https://x/${dir}/`).pathname.replace(/^\//, "");
               return [t, await fetchText(`${SOURCE_BASE}/${ref}/${resolved}`, SOURCE_TIMEOUT_MS)];
-            })
+            }
           );
           for (const item of txtSettled) {
             if (item.status !== "fulfilled") continue;
@@ -1981,15 +2540,26 @@ async function refresh({ force = false, recheck = false } = {}) {
 
         if (sourceRead) {
           const extracted = extractRecipe(fetchedFiles);
-          Object.assign(update, extracted);
           const allCoreFetched = Object.keys(SOURCE_FILES).every(
             (k) => typeof fetchedFiles[k] === "string" && fetchedFiles[k].length > 0
           );
-          const allSettledOk = settled.every((item) => item.status === "fulfilled");
-          if (allCoreFetched && allSettledOk) {
+          // A partial read is not a profile. Adopting it dropped the tools
+          // whose file failed to load, and the bridge then sent a tool set the
+          // CLI never sends — which is what the gate rejects. A file upstream
+          // removed is not a failed read, so it does not block adoption; a
+          // transient status does, and such a read falls back to the last
+          // complete profile instead.
+          if (allCoreFetched && !failedTransiently) {
+            Object.assign(update, extracted);
             lastSyncedSource = { ref, extracted, fetchRef: global.fetch };
             if (extracted.tools && Object.keys(extracted.tools).length > 0) {
               writeCachedSource(ref, extracted);
+            }
+          } else {
+            const fallbackSource = readCachedSource(ref) || readCachedSource();
+            if (fallbackSource && fallbackSource.extracted) {
+              Object.assign(update, fallbackSource.extracted);
+              sourceRead = true;
             }
           }
         } else {
@@ -2255,8 +2825,25 @@ function resolveModelAlias(name) {
  * unrecognised condition leaves the list untouched rather than guessing).
  */
 function applyToolOverrides(names, modelId) {
+  if (!Array.isArray(names)) return [];
+  // The release states the rule in `tool/model-policy.ts`: a GPT-5-or-newer
+  // model (except `oss` and `gpt-4`) edits with `patch` and loses `edit` and
+  // `write`; every other model keeps `edit` and `write` and loses `patch`.
+  // The older rule read from `patch.ts` no longer exists upstream, so this
+  // replaces it rather than layering on top of it.
+  if (modelPolicy) {
+    const id = String(modelId || "").toLowerCase();
+    const marker = modelPolicy.modelMarker;
+    const excluded = modelPolicy.excludedMarkers || [];
+    const usesPatch =
+      Boolean(marker) &&
+      id.includes(marker) &&
+      !excluded.some((x) => id.includes(x));
+    const remove = usesPatch ? modelPolicy.patchModels : modelPolicy.otherModels;
+    return names.filter((n) => !remove.includes(n));
+  }
   const rule = toolOverrides;
-  if (!rule || !Array.isArray(names)) return names.slice();
+  if (!rule) return names.slice();
   const id = String(modelId || "");
   const cond = String(rule.condition || "");
   const tests = [...cond.matchAll(/(!?)\s*event\.model\.id\.includes\(\s*"([^"]+)"\s*\)/g)];
@@ -2387,6 +2974,15 @@ function getHeaderNames() {
  * available" and keeps the static text byte-identical to the CLI's.
  */
 function withDynamicDescription(name, description) {
+  // `subagent`'s description ends with the agents a child session may be
+  // started with. The release declares them in its agent plugin, so the same
+  // list is what the CLI sends; the bridge has no child sessions of its own,
+  // but the text is part of the tool's shape.
+  if (name === "subagent" && agents.length > 0) {
+    const heading = "Available subagents:";
+    const list = agents.map((a) => `- ${a.id}: ${a.description}`);
+    return [description, "", heading, ...list].join("\n");
+  }
   const spec = dynamicDescriptions && dynamicDescriptions[name];
   if (!spec || !Array.isArray(spec.appendPrefix) || spec.appendPrefix.length === 0) return description;
   const joiner = spec.joiner || "\n";
@@ -2572,6 +3168,8 @@ function __reset() {
   modelFacts = {};
   toolOverrides = null;
   dynamicDescriptions = null;
+  modelPolicy = null;
+  agents = [];
   lastRelease = null;
   lastAvailable = null;
   lastCheckTime = 0;

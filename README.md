@@ -392,9 +392,10 @@ Client ──▶ Bridge (:20129, Bun) ──▶ https://opencode.ai/inference/op
 | Session ID prefix | `packages/schema/src/session-id.ts` | `ses_` |
 | User-Agent template | `packages/core/src/app.ts` | `opencode/${channel}/${version}/${cli}` |
 | Required & optional gate headers | `packages/core/src/session/model-request.ts` | 7 core OpenCode headers |
-| Tool plugin list & wire allowlist | GitHub tree listing of `packages/core/src/tool/plugin/*.ts` + `codemode/tool.ts` | 13 known plugins (`read`, `shell`, `edit`, etc.) |
+| Tool plugin list & wire allowlist | GitHub tree listing of `packages/core/src/tool/plugin/*.ts` + `codemode/tool.ts` | 30 known plugins (`read`, `shell`, `edit`, etc.) |
 | Tool JSON schemas & descriptions | Effect Schema AST parser across plugin `.ts`, sibling `.txt`, and `@opencode/schema/*` | `DEFAULT_TOOLS` (`read`, `shell`) |
-| Model-conditional tool swaps (`edit`/`write` vs `patch`) | `packages/core/src/tool/plugin/patch.ts` | `gpt-*` condition rule |
+| Model-conditional tool swaps (`edit`/`write` vs `patch`) | `packages/core/src/tool/model-policy.ts` | `gpt-*` condition rule |
+| Release flags, agent list | `packages/schema/src/config/flag.ts`, `packages/core/src/plugin/agent.ts` | none (the tools behind a disabled flag are left out) |
 | Inference endpoints (`chatUrl`, `responsesUrl`) | `models.opencode.ai/api.json` (`opencode.api`, validated under `*.opencode.ai`) | `https://opencode.ai/inference/openai/v1/*` |
 | Free model list, paid/retired verdicts, family aliases, token limits | `models.opencode.ai/api.json` | `~/.opencode-free-bridge/cache/catalog.json` |
 

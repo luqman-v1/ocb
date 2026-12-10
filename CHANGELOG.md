@@ -1,4 +1,12 @@
 # Changelog
+## [2.7.9] — 2026-12-11
+
+### Fixed
+
+- The wire tool profile now follows the release the CLI actually ships. A tool's description is read from the registration that reaches the model (`options: { codemode: false }`) rather than the Code Mode variant, a description builder's arguments are resolved instead of being left as `${shell}`, `Schema.Int` maps to `integer` rather than `number`, the tools behind a flag that is off in a release build (`todo`, `env_secrets`, `cancel`) are dropped, and the per-model policy, the agent list and the flag registry are read from the release instead of being guessed.
+- A release's source files are no longer read in one wide burst. The raw-content host answers some of those reads with a transient 503, and the tool whose file failed to load then silently disappeared from the wire profile — the bridge sent a tool set the CLI never sends, and the gate rejected it. Reads are now bounded in number and retried, and a profile is only adopted when its read was complete.
+- A file upstream removed (404) is treated as a fact about the release rather than a failed read, so an upstream tool that is renamed or dropped no longer freezes the bridge on its last complete profile.
+
 ## [2.7.8] — 2026-12-10
 
 ### Fixed

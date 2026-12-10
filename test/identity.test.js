@@ -67,6 +67,7 @@ const LocationInput = Schema.Struct({
 const StructuredOutput = Schema.Struct({ content: Schema.String })
 export const ReadTool = Tool.define(name, async (editor) => {
   editor.add({
+    name,
     options: { codemode: false },
     description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Images and PDFs are presented directly to the model. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
     input: LocationInput,
@@ -110,6 +111,27 @@ export const ShellTool = Tool.define(name, async (editor) => {
 `,
 };
 
+/**
+ * Run a test with the on-disk source cache pointed at a fresh temp dir, so a
+ * profile cached by an earlier run (or by the developer's own bridge) cannot
+ * leak into the assertions.
+ */
+async function withCacheDir(fn) {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ofb-cache-"));
+  const prev = process.env.OPENCODE_CACHE_DIR;
+  process.env.OPENCODE_CACHE_DIR = tmpDir;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.OPENCODE_CACHE_DIR;
+    else process.env.OPENCODE_CACHE_DIR = prev;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function mockUpstream({
   versions = ["2.0.32"],
   source = SOURCE,
@@ -117,6 +139,7 @@ function mockUpstream({
   failUpdateApi = false,
   minimum = false,
   sha = "d4a6223d017e17f1beaa91d3e6ecc6511c5132ad",
+  fileStatus = {},
 } = {}) {
   const calls = [];
   global.fetch = async (url) => {
@@ -152,6 +175,8 @@ function mockUpstream({
 
     if (u.includes("raw.githubusercontent.com")) {
       if (failSource) return { ok: false, status: 404 };
+      const file = u.split("/").pop();
+      if (fileStatus[file]) return { ok: false, status: fileStatus[file] };
       const key = u.includes("session-id.ts")
         ? "sessionId"
         : u.includes("identifier.ts")
@@ -159,9 +184,9 @@ function mockUpstream({
           : u.includes("app.ts")
             ? "app"
             : u.includes("read.ts")
-              ? "readTool"
+              ? "tool:read"
               : u.includes("shell.ts")
-                ? "shellTool"
+                ? "tool:shell"
                 : "modelRequest";
       return { ok: true, text: async () => source[key] || "" };
     }
@@ -511,6 +536,53 @@ describe("identity: refresh & update modes (reactive vs always)", () => {
     const sourceReads = second.filter((u) => u.includes("raw.githubusercontent.com"));
     assert.equal(sourceReads.length, 0);
     assert.ok(second.some((u) => u.includes("/update/api/")));
+  });
+
+  it("does not adopt a profile whose source read was cut short", async () => {
+    // The raw-content host answers some reads with a transient 503 under a
+    // wide burst. A profile built from such a read is missing the tool that
+    // file carried, and the bridge would then send a tool set the CLI never
+    // sends — which is what the gate refuses.
+    await withCacheDir(async () => {
+      mockUpstream({ versions: ["2.0.40"], fileStatus: { "read.ts": 503 } });
+      await identity.refresh({ force: true });
+      // The shipped default profile stays in place; the incomplete read is
+      // not adopted.
+      assert.equal(identity.getState().tools.source, "default");
+      assert.equal(identity.getToolNames().length, 2);
+    });
+  });
+
+  it("retries a transient source read and adopts the profile once it lands", async () => {
+    await withCacheDir(async () => {
+      mockUpstream({ versions: ["2.0.40"] });
+      const base = global.fetch;
+      let reads = 0;
+      global.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes("raw.githubusercontent.com") && u.endsWith("read.ts")) {
+          reads++;
+          if (reads === 1) return { ok: false, status: 503 };
+          return { ok: true, text: async () => SOURCE["tool:read"] };
+        }
+        return base(url);
+      };
+      await identity.refresh({ force: true });
+      assert.ok(reads > 1, "the transient read must be retried");
+      assert.equal(identity.getState().tools.source, "source");
+      assert.ok(identity.getToolNames().includes("read"));
+    });
+  });
+
+  it("adopts the profile when a file upstream removed is missing", async () => {
+    // A 404 is a fact about the release (the tool is gone), not a failed read,
+    // so it must not block the profile from being adopted.
+    await withCacheDir(async () => {
+      mockUpstream({ versions: ["2.0.40"], fileStatus: { "read.ts": 404 } });
+      await identity.refresh({ force: true });
+      assert.equal(identity.getState().tools.source, "source");
+      assert.ok(!identity.getToolNames().includes("read"));
+    });
   });
 
   it("honours the operator-pinned user agent", async () => {
