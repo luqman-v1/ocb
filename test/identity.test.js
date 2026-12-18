@@ -55,6 +55,10 @@ export function useragent(app: Info) {
 `,
   "tool:read": `
 export const name = "read"
+const PageInput = Schema.Struct({
+  offset: Schema.optionalKey(Schema.Int),
+  limit: Schema.optionalKey(NonNegativeInt),
+})
 const LocationInput = Schema.Struct({
   path: Schema.String.annotate({ description: "File or directory to read" }),
   offset: PageInput.fields.offset.annotate({
@@ -69,7 +73,7 @@ export const ReadTool = Tool.define(name, async (editor) => {
   editor.add({
     name,
     options: { codemode: false },
-    description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Images and PDFs are presented directly to the model. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
+    description: "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
     input: LocationInput,
   })
 })
@@ -77,13 +81,14 @@ export const ReadTool = Tool.define(name, async (editor) => {
   "tool:shell": `
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
+const MAX_TIMEOUT_MS = 10 * 60 * 1_000
 const Input = Schema.Struct({
   command: Schema.String.annotate({ description: "Shell command string to execute" }),
   workdir: Schema.optionalKey(Schema.String).annotate({
     description: "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
   }),
   timeout: Schema.optionalKey(Schema.NonNegativeInt).annotate({
-    description: \`Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to \${DEFAULT_TIMEOUT_MS} for foreground commands. Background commands have no timeout by default.\`,
+    description: \`Optional timeout in milliseconds. The foreground wait defaults to \${DEFAULT_TIMEOUT_MS} and is capped at \${MAX_TIMEOUT_MS} (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command.\`,
   }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description: "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
@@ -97,8 +102,9 @@ const description = (shell?: string) => [
   "Prefer dedicated tools over shell commands when possible.",
   "When output is large, the full result is saved to a file and a truncated preview is returned.",
   "Rely on automatic truncation unless filtering the output is more useful.",
-  "Commands accept an optional timeout, background commands have no timeout by default.",
+  "Commands still running after their timeout move to the background.",
   "Background commands return immediately, and you will be notified when they complete.",
+  "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
 ].join(" ")
 export const ShellTool = Tool.define(name, async (editor) => {
   editor.add({
@@ -749,13 +755,13 @@ describe("identity: self-healing on gate rejection", () => {
 describe("identity: adaptive endpoints", () => {
   it("adopts catalog-derived endpoints and exposes them per request", () => {
     const changed = identity.applyRecipe({
-      chatUrl: "https://opencode.ai/inference/openai/v1/chat/completions",
-      responsesUrl: "https://opencode.ai/inference/openai/v1/responses",
+      chatUrl: "https://opencode.ai/inference/openai/v2/chat/completions",
+      responsesUrl: "https://opencode.ai/inference/openai/v2/responses",
     });
     assert.ok(changed.includes("chatUrl"));
     const e = identity.getEndpoints();
-    assert.equal(e.chatUrl, "https://opencode.ai/inference/openai/v1/chat/completions");
-    assert.equal(e.responsesUrl, "https://opencode.ai/inference/openai/v1/responses");
+    assert.equal(e.chatUrl, "https://opencode.ai/inference/openai/v2/chat/completions");
+    assert.equal(e.responsesUrl, "https://opencode.ai/inference/openai/v2/responses");
     assert.equal(e.modelsUrl, identity.DEFAULT_RECIPE.modelsUrl);
   });
 

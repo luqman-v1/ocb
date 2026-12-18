@@ -1,4 +1,11 @@
 # Changelog
+## [2.7.10] — 2026-12-19
+
+### Fixed
+
+- The tool profile now derives correctly from OpenCode v2.6.4. `shell`'s input is built by a parameterised builder (`input(waitOffered(flags), join)`) and its `background` description by a ternary builder (`backgroundParameter(wait)`); both now resolve to the variant the released CLI sends, where every experimental flag is off. `wait` registers its description as a shorthand property naming a const string and takes no parameters (`Schema.Struct({})`) — both forms now parse instead of silently dropping the tool from the profile.
+- Shipped fallbacks synced to the v2.6.4 wire shape: `read` no longer claims images/PDFs are presented inline and its `offset` is a plain integer (upstream's `PageInput.offset` is `Schema.Int`, not `NonNegativeInt`); `shell`'s timeout description and session-ID sentence updated; default endpoints follow the provider catalog's `/inference/openai/v1` base; the plugin seed list gains `cross-session` and `wait`.
+
 ## [2.7.9] — 2026-12-11
 
 ### Fixed

@@ -937,8 +937,8 @@ describe("server unit & integration tests", () => {
       assert.equal(res.status, 200);
       assert.equal(res.body.choices[0].message.content, "OK from responses");
       assert.equal(urlsCalled.length, 2);
-      assert.match(urlsCalled[0], /\/inference\/v1\/chat\/completions$/);
-      assert.match(urlsCalled[1], /\/inference\/v1\/responses$/);
+      assert.match(urlsCalled[0], /\/inference\/openai\/v1\/chat\/completions$/);
+      assert.match(urlsCalled[1], /\/inference\/openai\/v1\/responses$/);
       assert.equal(isResponsesModel(newModel), true);
       markProtocolSupport(newModel, false);
     });

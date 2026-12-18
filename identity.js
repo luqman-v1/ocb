@@ -164,10 +164,10 @@ const DEFAULT_RECIPE = Object.freeze({
   // the `opencode` provider). The fallback here matches today's gate; a catalog
   // read at refresh time replaces them, so a path migration upstream is picked
   // up without a bridge release.
-  chatUrl: "https://opencode.ai/inference/v1/chat/completions",
-  responsesUrl: "https://opencode.ai/inference/v1/responses",
+  chatUrl: "https://opencode.ai/inference/openai/v1/chat/completions",
+  responsesUrl: "https://opencode.ai/inference/openai/v1/responses",
   modelsUrl: "https://opencode.ai/inference/v1/models",
-  catalogBase: "https://opencode.ai",
+  catalogBase: "https://opencode.ai/inference/openai/v1",
   // The header names upstream's own request builder sets, in its order. This is
   // the fallback when the source read fails, so it must be the complete set —
   // a partial list would silently stop sending a header the gate checks.
@@ -185,14 +185,13 @@ const DEFAULT_RECIPE = Object.freeze({
 const DEFAULT_TOOLS = Object.freeze({
   read: {
     description:
-      "Read the contents of a file or directory. Supports text files, images, and PDFs. Images and PDFs are presented directly to the model. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
+      "Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "File or directory to read" },
         offset: {
           type: "integer",
-          minimum: 0,
           description: "The line or directory entry to start reading from (1-based)",
         },
         limit: {
@@ -208,7 +207,7 @@ const DEFAULT_TOOLS = Object.freeze({
   },
   shell: {
     description:
-      "Execute a shell command and return its output. Commands run on Linux using bash. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands accept an optional timeout, background commands have no timeout by default. Background commands return immediately, and you will be notified when they complete.",
+      "Execute a shell command and return its output. Commands run on Linux using bash. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
     parameters: {
       type: "object",
       properties: {
@@ -222,7 +221,7 @@ const DEFAULT_TOOLS = Object.freeze({
           type: "integer",
           minimum: 0,
           description:
-            "Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands. Background commands have no timeout by default.",
+            "Optional timeout in milliseconds. The foreground wait defaults to 120000 and is capped at 600000 (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command.",
         },
         background: {
           type: "boolean",
@@ -326,6 +325,7 @@ let knownPlugins = [
   "classify",
   "codemode-agents",
   "codemode-worker",
+  "cross-session",
   "edit",
   "env-secret",
   "file-diff",
@@ -346,6 +346,7 @@ let knownPlugins = [
   "subagent",
   "todo",
   "video-generate",
+  "wait",
   "webfetch",
   "websearch",
   "write",
@@ -645,6 +646,120 @@ function readStructAt(source, indexOfStruct) {
 }
 
 /**
+ * Resolve the struct a local input builder returns for the released CLI:
+ * `const input = (wait, persistent = false) => { const base = Schema.Struct({...}); return persistent ? withPersistent(base) : base }`.
+ *
+ * The registration passes flag-derived arguments (`input(waitOffered(flags),
+ * join)`), and `waitOffered` is off whenever `full_codemode` is off — which
+ * it is in every release build. A non-literal argument therefore evaluates
+ * to false, the variant the release itself exports as `Input`.
+ */
+function resolveBuilderStruct(source, fnName, argsText) {
+  const decl = source.match(
+    new RegExp(`(?:const|export\\s+const)\\s+${fnName}\\s*=\\s*\\(([^)]*)\\)\\s*=>\\s*`)
+  );
+  if (!decl) return null;
+  const params = decl[1]
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const m = p.match(/^([A-Za-z_$][\w$]*)\??(?::[^=]+)?(?:=\s*(.+))?$/s);
+      return m ? { name: m[1], def: m[2] !== undefined ? m[2].trim() : null } : null;
+    })
+    .filter(Boolean);
+  const literalValue = (raw) => {
+    const text = String(raw || "").trim();
+    if (text === "true") return true;
+    if (text === "false") return false;
+    if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+    const lit = text.match(/^"((?:[^"\\]|\\.)*)"$/) || text.match(/^'((?:[^'\\]|\\.)*)'$/);
+    return lit ? unescapeLiteral(lit[1]) : undefined;
+  };
+  const args = argsText ? splitTopLevel(argsText) : [];
+  const env = {};
+  params.forEach((param, i) => {
+    const fromArg = literalValue(args[i]);
+    const value = fromArg !== undefined ? fromArg : literalValue(param.def);
+    env[param.name] = value !== undefined ? value : false;
+  });
+  const bodyStart = decl.index + decl[0].length;
+  if (source[bodyStart] !== "{") {
+    const at = source.indexOf("Schema.Struct", bodyStart);
+    return at >= 0 ? readStructAt(source, at) : null;
+  }
+  const body = readBalanced(source, bodyStart);
+  if (!body) return null;
+  const structs = {};
+  for (const m of body.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*Schema\.Struct\s*\(/g)) {
+    const expr = readStructAt(body, body.indexOf("Schema.Struct", m.index));
+    if (expr) structs[m[1]] = expr;
+  }
+  const pickBranch = (branch) => {
+    const text = String(branch || "").trim();
+    if (structs[text]) return structs[text];
+    const call = text.match(/^([A-Za-z_$][\w$]*)\(([\s\S]*)\)$/);
+    if (call && structs[call[2].trim()]) return structs[call[2].trim()];
+    const at = text.indexOf("Schema.Struct");
+    return at >= 0 ? readStructAt(text, at) : null;
+  };
+  const ret = body.match(/return\s+([^\n;]+)/);
+  if (ret) {
+    const expr = ret[1].trim();
+    let depth = 0;
+    let qAt = -1;
+    let cAt = -1;
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i];
+      if (ch === "(" || ch === "[" || ch === "{") depth++;
+      else if (ch === ")" || ch === "]" || ch === "}") depth--;
+      else if (depth === 0 && ch === "?" && qAt < 0) qAt = i;
+      else if (depth === 0 && ch === ":" && qAt >= 0) {
+        cAt = i;
+        break;
+      }
+    }
+    if (qAt >= 0 && cAt > qAt) {
+      const cond = expr.slice(0, qAt).trim();
+      const negated = cond.startsWith("!");
+      const key = cond.replace(/^!/, "").trim();
+      const truthy = env[key] !== undefined ? Boolean(env[key]) : /^(true|\d)/.test(cond);
+      const branch = (negated ? !truthy : truthy) ? expr.slice(qAt + 1, cAt) : expr.slice(cAt + 1);
+      const picked = pickBranch(branch);
+      if (picked) return picked;
+    } else {
+      const picked = pickBranch(expr);
+      if (picked) return picked;
+    }
+  }
+  const only = Object.values(structs);
+  return only.length === 1 ? only[0] : null;
+}
+
+/**
+ * Evaluate a local `const fn = (flag) => flag ? "..." : "..."` builder, as
+ * used for `backgroundParameter(wait)` in `shell`. The argument upstream
+ * passes is flag-derived, so anything that is not the literal `true` reads
+ * as off — the released CLI never enables the flags these builders key on.
+ */
+function evaluateTernaryLiteralCall(source, fnName, argText) {
+  const re = new RegExp(
+    `(?:const|export\\s+const)\\s+${fnName}\\s*=\\s*\\(([^)]*)\\)\\s*=>\\s*(!?)([A-Za-z_$][\\w$]*)\\s*\\?\\s*("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\`(?:[^\`\\\\]|\\\\.)*\`)\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\`(?:[^\`\\\\]|\\\\.)*\`)`,
+    "s"
+  );
+  for (const text of [source, typeof schemaCorpus === "string" ? schemaCorpus : null]) {
+    if (!text) continue;
+    const decl = text.match(re);
+    if (!decl) continue;
+    const first = String(splitTopLevel(argText || "")[0] || "").trim();
+    const value = first === "true";
+    const taken = (decl[2] === "!" ? !value : value) ? decl[4] : decl[5];
+    return readStringLiteral(taken);
+  }
+  return null;
+}
+
+/**
  * Locate the tool's input schema expression.
  *
  * Three forms upstream uses:
@@ -665,6 +780,13 @@ function findInputSchema(source) {
       const structAt = source.indexOf("Schema.Struct", source.indexOf(entry));
       const full = readStructAt(source, structAt);
       if (full) return full;
+    }
+    // `input: input(waitOffered(flags), join)` — a builder call whose variant
+    // is decided by flag-derived arguments (shell's persistent fields).
+    const builderCall = entry.match(/^([A-Za-z_$][\w$]*)\(([\s\S]*)\)$/);
+    if (builderCall) {
+      const built = resolveBuilderStruct(source, builderCall[1], builderCall[2]);
+      if (built) return built;
     }
     const named = entry.match(/^([A-Z][A-Za-z0-9_]*)\b/);
     if (named) {
@@ -710,6 +832,15 @@ function resolveInputAlias(source, varName) {
       const structAt = source.indexOf("Schema.Struct", decl.index);
       const full = readStructAt(source, structAt);
       if (full) return full;
+    }
+    // `export const Input = input(false)` — the exported default variant of a
+    // builder (shell). Resolve it through the builder instead of giving up.
+    const callDecl = source.match(
+      new RegExp(`(?:const|export\\s+const)\\s+${name}\\s*=\\s*([A-Za-z_$][\\w$]*)\\s*\\(([^)]*)\\)`)
+    );
+    if (callDecl && callDecl[1] !== "Schema") {
+      const built = resolveBuilderStruct(source, callDecl[1], callDecl[2]);
+      if (built) return built;
     }
     const alias = source.match(
       new RegExp(`(?:const|export\\s+const)\\s+${name}\\s*=\\s*([A-Z][A-Za-z0-9_]*)\\b`)
@@ -819,6 +950,24 @@ function parseFieldSchema(expr, source) {
     const pipeAt = working.indexOf(".pipe(");
     const annotateAt = working.indexOf(".annotate(");
     if (pipeAt >= 0 && annotateAt > pipeAt) description = null;
+  }
+
+  // `annotate({ description: backgroundParameter(wait) })` — the description
+  // is a call to a local ternary builder, not a literal (shell's `background`).
+  if (!description) {
+    const callAnnotate = working.match(
+      /\.annotate\(\{\s*description:\s*([A-Za-z_$][\w$]*)\(([^)]*)\)/
+    );
+    if (callAnnotate) {
+      const pipeAt = working.indexOf(".pipe(");
+      const annotateAt = working.indexOf(".annotate(");
+      if (!(pipeAt >= 0 && annotateAt > pipeAt)) {
+        const resolved = evaluateTernaryLiteralCall(source, callAnnotate[1], callAnnotate[2]);
+        if (resolved) {
+          description = schemaVars ? interpolateTemplate(resolved, schemaVars) : resolved;
+        }
+      }
+    }
   }
 
   // Base type, from the innermost constructor. A local alias
@@ -1103,6 +1252,8 @@ function registrationEntry(block, key) {
   const body = String(block.body || "").trim();
   const inner = body.startsWith("{") && body.endsWith("}") ? body.slice(1, -1) : body;
   for (const part of splitTopLevel(inner)) {
+    // Shorthand property (`description,` means `description: description`).
+    if (part.trim() === key) return key;
     const m = part.match(new RegExp(`^${key}\\s*:\\s*([\\s\\S]+)$`));
     if (m) return m[1].trim();
   }
@@ -1400,6 +1551,23 @@ function extractToolFromSource(source, fallbackName) {
       const literal = readStringLiteral(descExpr);
       if (literal !== null) description = interpolateTemplate(literal, vars);
     }
+    if (!description) {
+      // `description: description` — a bare identifier naming a const string
+      // declared in the same file (`wait`): resolve it where it is declared.
+      const ident = String(descExpr).match(/^([A-Za-z_$][\w$]*)$/);
+      if (ident) {
+        const decl = source.match(
+          new RegExp(
+            `(?:const|export\\s+const)\\s+${ident[1]}\\s*=\\s*("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|\`(?:[^\`\\\\]|\\\\.)*\`)`,
+            "s"
+          )
+        );
+        if (decl) {
+          const lit = readStringLiteral(decl[1]);
+          if (lit !== null) description = interpolateTemplate(lit, vars);
+        }
+      }
+    }
   }
   if (!description || description.length < 20) {
     const builderMatch = source.match(
@@ -1483,7 +1651,10 @@ function extractToolFromSource(source, fallbackName) {
   const inputExpr = findInputSchema(source);
   if (!inputExpr) return null;
   const parsed = parseSchemaExpr(inputExpr, source);
-  if (!parsed || Object.keys(parsed.properties).length === 0) return null;
+  // An explicitly empty struct (`wait`'s `Schema.Struct({})`) is a real,
+  // parameterless tool, not a failed parse.
+  const explicitlyEmpty = /Schema\.Struct\(\s*\{\s*\}\s*\)/.test(inputExpr);
+  if (!parsed || (Object.keys(parsed.properties).length === 0 && !explicitlyEmpty)) return null;
   const { properties, required } = parsed;
 
   return {
