@@ -817,6 +817,22 @@ function hostnameOf(hostHeader) {
 }
 
 /**
+ * `host[:port]` authority from a Host header, normalized the way URL.host
+ * normalizes an Origin (lowercase, IPv6 brackets kept, default port omitted).
+ * Comparing hostnames alone would let a page on another localhost port pass
+ * as same-origin.
+ */
+function hostAuthorityOf(hostHeader) {
+  const raw = String(hostHeader || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(`http://${raw}`).host.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Admin-surface gate: the panel and `/api/proxy` can change where every
  * outbound request goes, so they must not be reachable from a foreign page or
  * a rebound DNS name.
@@ -879,9 +895,9 @@ function adminRequestError(req) {
   // trusted automatically.
   const origin = String(req.headers?.origin || "").trim();
   if (origin) {
-    let originHost = "";
+    let originAuthority = "";
     try {
-      originHost = new URL(origin).hostname.toLowerCase();
+      originAuthority = new URL(origin).host.toLowerCase();
     } catch {
       return `Origin ${origin} tidak valid.`;
     }
@@ -889,7 +905,7 @@ function adminRequestError(req) {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (originHost !== host && !configured.includes(origin)) {
+    if (originAuthority !== hostAuthorityOf(req.headers?.host) && !configured.includes(origin)) {
       return `Origin ${origin} tidak diizinkan.`;
     }
   }
@@ -2377,6 +2393,7 @@ async function handleProxyApi(req, res, pathname) {
       : payload.pool;
     const result = proxy.setPool(spec);
     if (!result.ok) return send(400, { error: result.error });
+    rotationIneffectiveRuns = 0;
     console.log(
       `[opencode-free-bridge] Egress pool: ${result.pool.enabled}/${result.pool.size} aktif, strategi ${result.pool.strategy}`
     );
@@ -2418,6 +2435,7 @@ async function handleProxyApi(req, res, pathname) {
   if (typeof payload.url === "string") {
     const result = proxy.setProxyUrl(payload.url);
     if (!result.ok) return send(400, { error: result.error });
+    rotationIneffectiveRuns = 0;
     console.log(
       `[opencode-free-bridge] Egress ${result.mode === "proxy" ? `via proxy ${result.proxy}` : "direct"}`
     );
@@ -2496,6 +2514,9 @@ async function handleRotatorApi(req, res, pathname) {
     return send(400, { error: `Body harus berisi 'rotate': true, atau kolom konfigurasi (${configKeys.join(", ")}).` });
   }
   const result = rotator.setConfig(configPatch);
+  // A changed hop config is the operator's remedy for an ineffective hop;
+  // let the reactive path try again instead of staying latched by the breaker.
+  if (result.ok) rotationIneffectiveRuns = 0;
   return send(result.ok ? 200 : 400, result);
 }
 

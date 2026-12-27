@@ -1,4 +1,14 @@
 # Changelog
+## [2.7.12] — 2026-12-28
+
+### Fixed
+
+- The panel's Tor fields are write-only too: saving the rotator form with an empty password or cookie-path field keeps the stored value instead of deleting it (the same state-loss class as the command field). Clearing them is an explicit "Hapus password & cookie Tor tersimpan" checkbox.
+- A failed rotation command no longer echoes its command line. The error is built from the exit status/timeout plus a stderr tail, and `output`/`stderr` are no longer part of the rotation result, so an embedded token cannot surface through `/health`, `/api/rotator`, or the log buffer.
+- Usage accounting keys strip proxy credentials: the `/health` usage buckets and `usage.json` are keyed by the credential-free egress URL, with old keys migrated on load (duplicates merged).
+- Admin requests now compare the Origin authority (host:port) against the Host header; a page on another localhost port no longer passes as same-origin, and IPv6 literal origins (`[::1]:port`) match correctly.
+- The ineffective-rotation breaker resets when the operator changes the proxy, pool, or rotator config, so the reactive path is retried instead of staying latched.
+
 ## [2.7.11] — 2026-12-27
 
 ### Fixed

@@ -217,6 +217,16 @@ let cooldowns = { baseMs: DEFAULT_COOLDOWN_MS, maxMs: DEFAULT_MAX_COOLDOWN_MS };
 function keyOf(url) {
   return url ? url : "@direct";
 }
+/**
+ * Credential-free bucket key for usage accounting: `@direct` or the egress
+ * URL with its userinfo stripped. `/health` embeds the usage view, and a
+ * `http://user:pass@host` key would hand the proxy credentials to anyone who
+ * can read it.
+ */
+function usageKey(url) {
+  if (!url) return "@direct";
+  return String(url).replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1");
+}
 /** Usage accounting gate: false skips an entry flagged `meter: false` in config. */
 function shouldMeter(url) {
   const entry = url
@@ -269,6 +279,12 @@ function healthId(key) {
 function healthLabel(key) {
   if (key === "@direct") return "direct";
   const entry = pool.entries.find((e) => keyOf(e.url) === key);
+  return entry ? entry.label : null;
+}
+
+function usageLabel(key) {
+  if (key === "@direct") return "direct";
+  const entry = pool.entries.find((e) => usageKey(e.url) === key);
   return entry ? entry.label : null;
 }
 
@@ -918,7 +934,7 @@ function netFetch(url, init, egressUrl = null) {
           origRead().then((chunk) => {
             if (chunk && chunk.value && chunk.value.byteLength) {
               loadUsage();
-              const e = usageEntry(keyOf(egressUrl));
+              const e = usageEntry(usageKey(egressUrl));
               e.responseBytes += chunk.value.byteLength;
               persistUsage();
             }
@@ -979,7 +995,21 @@ function loadUsage() {
   try {
     const json = JSON.parse(fs.readFileSync(usageFile(), "utf8"));
     if (json && typeof json.day === "string" && json.perEgress && typeof json.perEgress === "object") {
-      if (json.day === new Date().toISOString().slice(0, 10)) usage = { day: json.day, perEgress: json.perEgress };
+      if (json.day === new Date().toISOString().slice(0, 10)) {
+        // Migrate pre-fix keys that still carried proxy credentials, merging
+        // buckets that collapse to the same credential-free key.
+        const perEgress = {};
+        for (const [oldKey, entry] of Object.entries(json.perEgress)) {
+          const key = oldKey === "@direct" ? "@direct" : usageKey(oldKey);
+          const e = (perEgress[key] ||= {
+            requests: 0, okRequests: 0, requestBytes: 0, responseBytes: 0, promptTokens: 0, completionTokens: 0,
+          });
+          for (const field of ["requests", "okRequests", "requestBytes", "responseBytes", "promptTokens", "completionTokens"]) {
+            e[field] += Math.max(0, Math.round(Number(entry?.[field]) || 0));
+          }
+        }
+        usage = { day: json.day, perEgress };
+      }
     }
   } catch {}
 }
@@ -999,7 +1029,7 @@ function recordUsage(egressUrl, requestBytes, responseBytes, { ok = false, promp
   // null/undefined means the direct entry; keyOf maps it to "@direct" so
   // direct traffic is accounted too, not silently dropped.
   loadUsage();
-  const e = usageEntry(keyOf(egressUrl));
+  const e = usageEntry(usageKey(egressUrl));
   e.requests += 1;
   e.requestBytes += Math.max(0, Math.round(requestBytes) || 0);
   e.responseBytes += Math.max(0, Math.round(responseBytes) || 0);
@@ -1020,7 +1050,7 @@ function describeUsage() {
     const tokens = e.promptTokens + e.completionTokens;
     out.perEgress[key] = {
       ...e,
-      label: healthLabel(key),
+      label: usageLabel(key),
       totalMB: Math.round(mb * 100) / 100,
       tokensPerMB: mb > 0.01 ? Math.round(tokens / mb) : null,
     };

@@ -767,6 +767,8 @@ const rotHopBtn = $("rot-hop");
 const rotReport = $("rot-report");
 const rotClearWrap = $("rot-clear-wrap");
 const rotClearCommand = $("rot-clear-command");
+const rotClearControlWrap = $("rot-clear-control-wrap");
+const rotClearControl = $("rot-clear-control");
 
 function syncRotFields() {
   rotTorFields.hidden = rotProvider.value !== "tor";
@@ -782,6 +784,8 @@ function renderRotator(rot) {
   rotSaveBtn.disabled = locked || state.locked;
   rotClearWrap.hidden = !state.commandConfigured;
   if (!state.commandConfigured) rotClearCommand.checked = false;
+  rotClearControlWrap.hidden = !state.controlConfigured;
+  if (!state.controlConfigured) rotClearControl.checked = false;
   rotHopBtn.disabled = locked || state.locked || state.busy || !state.enabled;
   const status = $("rot-status");
   status.dataset.state = state.enabled ? (state.coolingForMs > 0 ? "cooling" : "ok") : "off";
@@ -835,12 +839,21 @@ rotSaveBtn.addEventListener("click", async () => {
     if (rotProvider.value === "tor") {
       payload.controlHost = rotControlHost.value;
       payload.controlPort = rotControlPort.value;
-      payload.controlPassword = rotControlPassword.value;
-      payload.controlCookiePath = rotControlCookie.value;
+      // Password and cookie path are write-only too: empty inputs keep the
+      // stored values, otherwise saving an unrelated edit would wipe them.
+      if (rotClearControl.checked) {
+        payload.controlPassword = "";
+        payload.controlCookiePath = "";
+      } else {
+        if (rotControlPassword.value) payload.controlPassword = rotControlPassword.value;
+        const cookiePath = rotControlCookie.value.trim();
+        if (cookiePath) payload.controlCookiePath = cookiePath;
+      }
     }
     const state = await send("/api/rotator", payload);
     rotCmd.value = "";
     rotClearCommand.checked = false;
+    rotClearControl.checked = false;
     rotControlPassword.value = "";
     rotControlCookie.value = "";
     renderRotator(state);
@@ -1191,12 +1204,13 @@ function renderPanel(description, { version = "", port = "" } = {}) {
       <div class="field">
         <label for="rot-control-password">Password kontrol Tor</label>
         <input id="rot-control-password" type="password" autocomplete="off" spellcheck="false">
-        <p class="hint">Isi password ATAU path cookie, tidak keduanya.</p>
+        <p class="hint">Isi password ATAU path cookie, tidak keduanya. Kolom kosong mempertahankan nilai tersimpan.</p>
       </div>
       <div class="field">
         <label for="rot-control-cookie">Path cookie Tor</label>
         <input id="rot-control-cookie" type="text" autocomplete="off" spellcheck="false" placeholder="/var/lib/tor/control_auth_cookie">
       </div>
+      <label class="rot-clear" id="rot-clear-control-wrap" hidden><input type="checkbox" id="rot-clear-control"> Hapus password & cookie Tor tersimpan</label>
     </div>
     <div class="actions">
       <button type="button" class="tonal" id="rot-save">Simpan konfigurasi</button>

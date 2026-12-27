@@ -265,11 +265,26 @@ function runCommand(command, timeoutMs) {
     // same trust level as the pool URLs a shell would split anyway. Windows
     // needs shell for anything touching warp-cli/PowerShell helpers.
     execFile(command, { shell: true, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+      const stderrText = String(stderr || "");
+      let error = null;
+      if (err) {
+        // err.message repeats the whole command line (and with it any token the
+        // operator embedded in it). Report only why it failed plus stderr tail.
+        const why = err.killed
+          ? "timed out"
+          : err.code !== undefined && err.code !== null
+            ? `exit ${err.code}`
+            : err.signal
+              ? `signal ${err.signal}`
+              : "failed";
+        const tail = stderrText.trim().slice(-200);
+        error = `Command failed (${why})${tail ? `: ${tail}` : ""}`.slice(0, 300);
+      }
       resolve({
         ok: !err,
-        error: err ? String(err.message || err).slice(0, 300) : null,
+        error,
         output: String(stdout || "").slice(-500),
-        stderr: String(stderr || "").slice(-500),
+        stderr: stderrText.slice(-500),
       });
     });
   });
@@ -345,8 +360,6 @@ async function rotate({ now = Date.now(), _probe = null, _run = runCommand, _con
           toIp: null,
           skipped: null,
           error: `Perintah rotasi gagal: ${run.error}`,
-          output: run.output,
-          stderr: run.stderr,
           durationMs: Date.now() - started,
         };
       }
@@ -384,8 +397,6 @@ async function rotate({ now = Date.now(), _probe = null, _run = runCommand, _con
           toIp: null,
           skipped: null,
           error: `Rotasi sirkuit Tor gagal: ${control.error}`,
-          output: run.output,
-          stderr: run.stderr,
           durationMs: Date.now() - started,
         };
       }
