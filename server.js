@@ -679,7 +679,12 @@ async function maybeRotateOn429(req, res, egressState) {
   if (res.writableEnded || res.destroyed || !req.socket || req.socket.destroyed) return false;
 
   const poolState = proxy.describe().pool;
-  if (poolState && poolState.active && poolState.enabled > 1) return false;
+  if (poolState && poolState.active && poolState.enabled > 1) {
+    console.warn(
+      `[opencode-free-bridge] Rotator skipped on 429: pool has ${poolState.enabled} enabled egress(es); failover stays with the pool walk`
+    );
+    return false;
+  }
 
   console.warn(
     `[opencode-free-bridge] 429 on egress ${
@@ -3456,7 +3461,7 @@ function handleRequest(req, res) {
             const previous429Text = consumedErrorText;
             if (plainTries < quotaPlainRetries) {
               plainTries += 1;
-              console.warn(`[opencode-free-bridge] Quota 429: retry ${plainTries}/${quotaPlainRetries} on the same egress before rotating`);
+              console.warn(`[opencode-free-bridge] Quota 429: retry ${plainTries}/${quotaPlainRetries} on the same egress`);
               if (quotaRetryDelayMs) await sleep(quotaRetryDelayMs);
               try {
                 upstreamRes = await resend(egressState.egressUrl);

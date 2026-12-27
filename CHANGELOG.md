@@ -1,4 +1,12 @@
 # Changelog
+## [2.7.11] — 2026-12-27
+
+### Fixed
+
+- The panel's rotator form no longer deletes the stored hop command. The command field is write-only (never prefilled), and saving used to send the empty field as `command: ""`, which removed the command and silently disabled rotation whenever another option was edited. An empty field now keeps the stored command; deleting is an explicit *Hapus perintah tersimpan* checkbox that appears only while a command is configured.
+- `rotator.json` is written owner-only (`0600`) on every save, matching `proxy.json`. An existing file kept its old mode (world-readable) because `writeFileSync`'s `mode` only applies on creation.
+- A rotator that is skipped because the proxy pool has ≥2 enabled entries now logs the reason (`Rotator skipped on 429: pool has N enabled egress(es)`), and the quota retry log no longer promises a rotation the pool gate will refuse.
+
 ## [2.7.10] — 2026-12-19
 
 ### Fixed

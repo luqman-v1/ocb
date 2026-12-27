@@ -101,6 +101,9 @@ function writeConfig(config) {
     // 0600: the command may embed a token or path an operator treats as
     // sensitive; the panel never echoes it back either.
     fs.writeFileSync(configFile(), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    // An existing file keeps its old mode; chmod like proxy.js so a command
+    // written by an older release is not left world-readable.
+    fs.chmodSync(configFile(), 0o600);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: `Gagal menulis ${configFile()}: ${err.message}` };

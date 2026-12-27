@@ -232,6 +232,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 .logtabs button[aria-pressed="true"] { background: var(--secondary-container); color: var(--on-secondary-container); }
 .logtabs .log-auto { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 0.875rem; font-weight: 500; }
 .logtabs .log-auto input { width: auto; margin: 0; }
+.rot-clear { display: inline-flex; align-items: center; gap: 8px; margin: 8px 0 0; font-size: 0.875rem; font-weight: 500; }
+.rot-clear[hidden] { display: none; }
+.rot-clear input { width: auto; margin: 0; }
 #log-stamp { margin: 0; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 8px 20px; margin: 0; font-size: 0.9375rem; }
 dt { color: var(--on-surface-variant); }
@@ -762,6 +765,8 @@ const rotTorFields = $("rot-tor-fields");
 const rotSaveBtn = $("rot-save");
 const rotHopBtn = $("rot-hop");
 const rotReport = $("rot-report");
+const rotClearWrap = $("rot-clear-wrap");
+const rotClearCommand = $("rot-clear-command");
 
 function syncRotFields() {
   rotTorFields.hidden = rotProvider.value !== "tor";
@@ -775,6 +780,8 @@ function showRotReport(nodes) {
 function renderRotator(rot) {
   const state = rot || {};
   rotSaveBtn.disabled = locked || state.locked;
+  rotClearWrap.hidden = !state.commandConfigured;
+  if (!state.commandConfigured) rotClearCommand.checked = false;
   rotHopBtn.disabled = locked || state.locked || state.busy || !state.enabled;
   const status = $("rot-status");
   status.dataset.state = state.enabled ? (state.coolingForMs > 0 ? "cooling" : "ok") : "off";
@@ -817,10 +824,14 @@ async function loadRotator() {
 rotProvider.addEventListener("change", syncRotFields);
 rotSaveBtn.addEventListener("click", async () => {
   try {
-    const payload = {
-      provider: rotProvider.value,
-      command: rotCmd.value,
-    };
+    // The command field is write-only (never prefilled), so an empty field
+    // must mean "keep the stored command", not "delete it": editing any
+    // other option used to wipe the command and silently disable rotation.
+    // Deleting is the explicit checkbox.
+    const payload = { provider: rotProvider.value };
+    const cmd = rotCmd.value.trim();
+    if (rotClearCommand.checked) payload.command = "";
+    else if (cmd) payload.command = cmd;
     if (rotProvider.value === "tor") {
       payload.controlHost = rotControlHost.value;
       payload.controlPort = rotControlPort.value;
@@ -829,6 +840,7 @@ rotSaveBtn.addEventListener("click", async () => {
     }
     const state = await send("/api/rotator", payload);
     rotCmd.value = "";
+    rotClearCommand.checked = false;
     rotControlPassword.value = "";
     rotControlCookie.value = "";
     renderRotator(state);
@@ -1164,7 +1176,8 @@ function renderPanel(description, { version = "", port = "" } = {}) {
       <label for="rot-command">Perintah rotasi (WARP, atau opsional untuk Tor)</label>
       <input id="rot-command" name="rot-command" type="text" autocomplete="off"
              spellcheck="false" placeholder="powershell -File C:\\warp\\hop.ps1">
-      <p class="hint">Untuk WARP: script reconnect tunnel. Untuk Tor: bisa dikosongkan jika control port diisi. Kosongkan keduanya untuk mematikan rotator.</p>
+      <p class="hint">Untuk WARP: script reconnect tunnel. Untuk Tor: bisa dikosongkan jika control port diisi. Kolom kosong tidak menghapus perintah tersimpan; centang opsi di bawah untuk mematikan rotator WARP.</p>
+      <label class="rot-clear" id="rot-clear-wrap" hidden><input type="checkbox" id="rot-clear-command"> Hapus perintah tersimpan</label>
     </div>
     <div id="rot-tor-fields" hidden>
       <div class="field">
