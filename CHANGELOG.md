@@ -1,4 +1,17 @@
 # Changelog
+## [2.7.13] — 2026-12-28
+
+### Fixed
+
+- Pool 429 handling classifies the body first: only a quota 429 (`FreeUsageLimitError`) parks the egress and walks the pool; a model-capacity 429 (`RateLimitError`) passes through without cooling every entry or retrying through the pool.
+- Pool failover accepts the `direct` entry (`url: ""`) in both transport and gate failovers; previously the empty URL counted as "no egress".
+- Egress probes follow the active egress in pool mode: `/api/egress-ip` and manual rotation use `pick()`, and the priority-recovery probe passes the direct entry's empty URL through instead of letting the pool choose another proxy.
+- `proxy.netFetch` resolves the egress once so metering (`usage.json`, `/health.egress.usage`) attributes traffic to the entry that actually carried it, not `@direct`; `meter:false` follows the same entry.
+- The panel pool editor round-trips existing entries: prefill uses the full credential-free URL (and `direct`), saving an untouched line keeps stored proxy credentials, and the proxy's environment lock no longer disables the rotator panel buttons.
+- `/health` no longer exposes `configPath` or the rotator `probeUrl`, and reports the effective ineffective-rotation limit. The quota-429 classifier inside the recovery loop matches the initial classification (`quota spent` included).
+- Tool profile follows the release's flag helpers (`if (!waitOffered(flags)) return`): the helper body is evaluated against the release flag values, so `wait` is no longer advertised. `description: DESCRIPTION` imported from `patch.txt` now resolves to the file so the wire description is the real one, not the nested Code Mode text; transient failures while fetching cross-file refs or `.txt` descriptions block adoption of a partial profile.
+- Docker docs and `docker-compose.example.yml` describe the working Docker API path: an internal `docker-socket-proxy` with `POST=1` + `ALLOW_RESTARTS=1`, a `restart` command that checks `res.ok`, and the Linux `host-gateway` loopback caveat (no `0.0.0.0:2375` advice).
+
 ## [2.7.12] — 2026-12-28
 
 ### Fixed

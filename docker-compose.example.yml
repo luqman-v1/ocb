@@ -4,8 +4,8 @@
 #   docker compose up -d
 #
 # Or the minimal variant (no WARP sidecar): keep only the `bridge` service,
-# drop the `warp` service and the two WARP_* environment lines, and if you do
-# not use an egress proxy at all, nothing else changes.
+# drop the `warp` + `docker-socket-proxy` services and the WARP_ROTATE_CMD
+# line, and if you do not use an egress proxy at all, nothing else changes.
 #
 # The bridge publishes on 127.0.0.1 only: it has no authentication (the API
 # key is the literal string "public"), so 0.0.0.0 would expose an open relay
@@ -30,18 +30,23 @@ services:
       # (docker compose pull && docker compose up -d).
       AUTO_UPDATE: "0"
       # Reactive WARP hop (rotator): on a quota 429 the bridge restarts the
-      # warp sidecar's main process through the Docker API; its entrypoint
-      # re-registers (license persisted in the warp-state volume) and
-      # reconnects, which allocates a fresh WARP /64. The rotator then polls
-      # the exit IP through the SAME egress (http://warp:1080, set once in the
-      # panel or pre-seed it by calling POST /api/proxy after start).
+      # warp sidecar through the Docker API; its entrypoint re-registers
+      # (license persisted in the warp-state volume) and reconnects, which
+      # allocates a fresh WARP /64. The rotator then polls the exit IP
+      # through the SAME egress (http://warp:1080, set once in the panel or
+      # pre-seed it by calling POST /api/proxy after start).
       #
       # This needs the Docker API reachable WITHOUT the socket (Bun's fetch
-      # has no unix-socket support): dockerd publishing 127.0.0.1:2375 on the
-      # host, or a docker-socket-proxy. host.docker.internal resolves to the
-      # host on Docker Desktop natively; the extra_hosts line covers Linux.
+      # has no unix-socket support). The docker-socket-proxy service below is
+      # attached to this compose network only (no published port) and allows
+      # exactly one write: POST /containers/.../restart. On Linux
+      # host.docker.internal is the bridge gateway, NOT host loopback, so a
+      # dockerd bound to 127.0.0.1:2375 is unreachable from here; binding it
+      # to 0.0.0.0 would expose the unauthenticated Docker API to the host's
+      # network. Check res.ok so a refused restart fails the hop instead of
+      # burning the full probe timeout.
       WARP_ROTATE_CMD: >-
-        bun -e "await fetch('http://' + (process.env.DOCKER_HOST || 'host.docker.internal') + ':2375/containers/warp/kill?signal=HUP', {method:'POST'})"
+        bun -e "const r=await fetch('http://docker-socket-proxy:2375/containers/warp/restart?t=3',{method:'POST'}); if(!r.ok) process.exit(1)"
     volumes:
       - bridge-cache:/data/cache
       - bridge-state:/data/state
@@ -61,8 +66,44 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+
+  # Docker API proxy for the WARP hop. Internal network only (no ports), and
+  # only POST restarts are allowed: GET container endpoints, start/stop, exec
+  # and everything else stay closed. Mount the socket read-only.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      POST: "1"
+      ALLOW_RESTARTS: "1"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      CONTAINERS: "0"
+      DISABLE_IPV6: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      INFO: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PING: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VERSION: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    security_opt:
+      - no-new-privileges:true
 
   # WARP tunnel fronting an HTTP proxy. GOST (the image's default
   # GOST_ARGS=-L :1080) serves HTTP AND SOCKS5 on the same port, so Bun's

@@ -592,11 +592,11 @@ async function egressFetch(url, init, state) {
   } catch (err) {
     const pool = proxy.describe().pool;
     const canFailover = pool && pool.active && pool.enabled > 1;
-    if (!canFailover || !state.egressUrl) throw err;
+    if (!canFailover) throw err;
 
     proxy.markFailure(state.egressUrl, { reason: `transport: ${err.message}`.slice(0, 200) });
     const next = proxy.pick({ exclude: state.egressUrl });
-    if (!next.url || next.url === state.egressUrl) throw err;
+    if (next.url === null || next.url === undefined || next.url === state.egressUrl) throw err;
 
     console.warn(
       `[opencode-free-bridge] Egress ${
@@ -636,6 +636,30 @@ function retryAfterMs(res) {
   if (Number.isNaN(at)) return null;
   const delta = at - Date.now();
   return delta > 0 ? delta : null;
+}
+
+/**
+ * Classify an upstream 429 by its body. "quota" is the per-IP free-usage kind
+ * (FreeUsageLimitError) that another egress can fix; "capacity" is a busy
+ * model (RateLimitError / "Endpoint is unavailable") that no IP change helps;
+ * "unknown" is anything else. The pool walk, the rotator and the quota loop
+ * read this so the three cannot disagree about the same response.
+ */
+function classify429Body(text) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text || "");
+  } catch {}
+  const type = parsed?.error?.type || parsed?.type || "";
+  const msg = parsed?.error?.message || parsed?.message || text || "";
+  if (type === "RateLimitError" || /endpoint is unavailable|try again/i.test(msg)) return "capacity";
+  if (
+    type === "FreeUsageLimitError" ||
+    /free usage|free.?tier.*(limit|quota|allowance)|quota spent/i.test(msg)
+  ) {
+    return "quota";
+  }
+  return "unknown";
 }
 
 /**
@@ -2356,7 +2380,7 @@ async function handleProxyApi(req, res, pathname) {
       const probe = require("./rotator").probeExitIp(
         "https://www.cloudflare.com/cdn-cgi/trace",
         8000,
-        proxy.getProxyUrl() || null
+        proxy.pick().url || null
       );
       const { ip, error } = await probe;
       return send(200, { ok: Boolean(ip), ip: ip || null, error: error || null, mode: proxy.describe().mode });
@@ -2489,7 +2513,7 @@ async function handleRotatorApi(req, res, pathname) {
     rotationIneffectiveRuns = 0;
     const result = await rotator
       .rotate({
-        egressUrl: proxy.getProxyUrl() || null,
+        egressUrl: proxy.pick().url || null,
         trigger: "manual",
         ignoreCooldown: true,
       })
@@ -2764,6 +2788,13 @@ function handleRequest(req, res) {
     res.writeHead(200, { "Content-Type": "application/json" });
     const idState = identity.getState();
     const proxyState = proxy.describe();
+    // `/health` is not admin-gated: keep the state-directory path and the
+    // operator's probe URL out of the public document (the panel reads them
+    // from the admin-gated `/api/proxy` / `/api/rotator`).
+    const proxyHealth = { ...proxyState };
+    delete proxyHealth.configPath;
+    const rotatorView = { ...rotator.describe() };
+    delete rotatorView.probeUrl;
     let usageView = null;
     try {
       usageView = proxy.describeUsage();
@@ -2794,16 +2825,16 @@ function handleRequest(req, res) {
                   ? "relay"
                   : "direct",
           ...(UPSTREAM_RELAY_URL ? { relay: relayLabel(UPSTREAM_RELAY_URL) } : {}),
-          proxy: proxyState,
+          proxy: proxyHealth,
           // Reactive egress rotator (WARP-style hop on 429). Presence here with
           // `enabled: false` means the module is loaded but no command is set.
           // rotationIneffective counts consecutive rotations whose fresh
           // address was refused again; at the limit the reactive hook parks
           // itself until a manual rotation or process restart.
           rotator: {
-            ...rotator.describe(),
+            ...rotatorView,
             rotationIneffective: rotationIneffectiveRuns,
-            rotationIneffectiveLimit: ROTATION_INEFFECTIVE_LIMIT,
+            rotationIneffectiveLimit: Math.max(ROTATION_INEFFECTIVE_LIMIT, quotaMaxRotations),
             quotaRecovery: {
               plainRetries: quotaPlainRetries,
               maxRotations: quotaMaxRotations,
@@ -3212,10 +3243,15 @@ function handleRequest(req, res) {
           }
         }
 
-        // Spent allowance on a pooled egress. A 429 means transport and request
-        // shape were both accepted and only this IP's quota is gone, so the one
-        // useful action is to spend the retry on a different IP instead of
-        // replaying an identical request at an address upstream just refused.
+        // Spent allowance on a pooled egress. Only the per-IP allowance kind
+        // (FreeUsageLimitError) is an egress failure worth parking the entry
+        // and walking the pool for: transport and request shape were accepted
+        // and only this IP's quota is gone, so the one useful action is to
+        // spend the retry on a different IP instead of replaying an identical
+        // request at an address upstream just refused. A capacity 429
+        // (RateLimitError "Endpoint is unavailable") is a busy model — another
+        // IP cannot make it less busy — and must pass through untouched
+        // instead of cooling every pool entry.
         //
         // This walks the pool rather than failing over once. A single retry was
         // not enough: two spent IPs at the front handed the client a 429 while
@@ -3223,77 +3259,101 @@ function handleRequest(req, res) {
         // every enabled member has been refused in this request — at that point
         // there is genuinely nothing left to try, and saying so is correct.
         if (!upstreamRes.ok && upstreamRes.status === 429) {
-          const poolState = proxy.describe().pool;
-          const canFailover = poolState && poolState.active && poolState.enabled > 1;
-          recordEgressFailure(egressState, {
-            reason: "allowance 429",
-            cooldownMs: retryAfterMs(upstreamRes) ?? (poolState ? poolState.cooldownMs * 4 : null),
-          });
-
-          if (canFailover) {
-            // Every egress already refused for *this* request. `pick()` skips
-            // cooling entries, but a just-recorded failure is cooling too, so
-            // this also prevents revisiting one. The cap guards a pool whose
-            // entries resolve to the same URL.
-            const tried = new Set();
-            if (egressState.egressUrl !== null && egressState.egressUrl !== undefined) {
-              tried.add(egressState.egressUrl);
+          let body429 = consumedErrorText;
+          if (body429 === null || body429 === undefined) {
+            try {
+              body429 = await upstreamRes.text();
+            } catch {
+              body429 = "";
             }
-            const MAX = Math.max(2, poolState.enabled);
+            consumedErrorText = body429;
+          }
+          if (classify429Body(body429) === "quota") {
+            const poolState = proxy.describe().pool;
+            const canFailover = poolState && poolState.active && poolState.enabled > 1;
+            recordEgressFailure(egressState, {
+              reason: "allowance 429",
+              cooldownMs: retryAfterMs(upstreamRes) ?? (poolState ? poolState.cooldownMs * 4 : null),
+            });
 
-            for (let attempt = 0; attempt < MAX; attempt += 1) {
-              // pick() excludes one entry, not a list. Pass the one we just
-              // refused; it is also in cooldown now, so this is redundant
-              // rather than load-bearing — which is the point.
-              const next = proxy.pick({ exclude: egressState.egressUrl });
-              // `cooling` means pick() found no ready candidate at all: every
-              // member is already parked by an earlier request. Walking the pool
-              // then spends one request per entry on an upstream that has
-              // already refused each of them, which is exactly how an egress
-              // that served nothing today still accumulates failures and gets
-              // stamped with a fresh 429. Nothing healthy is left to try, so
-              // fail fast and let Retry-After carry the wait instead.
-              if (next.cooling) {
-                console.warn(
-                  `[opencode-free-bridge] Pool has no ready egress (${poolState.enabled} enabled, all cooling); not walking it`
-                );
-                break;
+            if (canFailover) {
+              // Every egress already refused for *this* request. `pick()` skips
+              // cooling entries, but a just-recorded failure is cooling too, so
+              // this also prevents revisiting one. The cap guards a pool whose
+              // entries resolve to the same URL.
+              const tried = new Set();
+              if (egressState.egressUrl !== null && egressState.egressUrl !== undefined) {
+                tried.add(egressState.egressUrl);
               }
-              const key = next.url === null || next.url === undefined ? "@direct" : next.url;
-              if (tried.has(key)) break;
-              tried.add(key);
+              const MAX = Math.max(2, poolState.enabled);
+              let stopNonQuota = false;
 
-              console.warn(
-                `[opencode-free-bridge] Egress ${
-                  proxy.displayHost(egressState.egressUrl) || "direct"
-                } is out of allowance (429); trying ${
-                  proxy.displayHost(next.url) || "direct"
-                } (${tried.size}/${poolState.enabled})`
-              );
-              egressState.egress = next;
-              egressState.egressUrl = next.url;
-              upstreamRes = await egressFetch(upstreamUrl, {
-                method: "POST",
-                headers: upstreamHeaders,
-                body: JSON.stringify(upstreamBody),
-                signal: abortController.signal,
-              }, egressState);
-              consumedErrorText = null;
+              for (let attempt = 0; attempt < MAX; attempt += 1) {
+                // pick() excludes one entry, not a list. Pass the one we just
+                // refused; it is also in cooldown now, so this is redundant
+                // rather than load-bearing — which is the point.
+                const next = proxy.pick({ exclude: egressState.egressUrl });
+                // `cooling` means pick() found no ready candidate at all: every
+                // member is already parked by an earlier request. Walking the pool
+                // then spends one request per entry on an upstream that has
+                // already refused each of them, which is exactly how an egress
+                // that served nothing today still accumulates failures and gets
+                // stamped with a fresh 429. Nothing healthy is left to try, so
+                // fail fast and let Retry-After carry the wait instead.
+                if (next.cooling) {
+                  console.warn(
+                    `[opencode-free-bridge] Pool has no ready egress (${poolState.enabled} enabled, all cooling); not walking it`
+                  );
+                  break;
+                }
+                const key = next.url === null || next.url === undefined ? "@direct" : next.url;
+                if (tried.has(key)) break;
+                tried.add(key);
 
-              if (upstreamRes.status !== 429) break;
+                console.warn(
+                  `[opencode-free-bridge] Egress ${
+                    proxy.displayHost(egressState.egressUrl) || "direct"
+                  } is out of allowance (429); trying ${
+                    proxy.displayHost(next.url) || "direct"
+                  } (${tried.size}/${poolState.enabled})`
+                );
+                egressState.egress = next;
+                egressState.egressUrl = next.url;
+                upstreamRes = await egressFetch(upstreamUrl, {
+                  method: "POST",
+                  headers: upstreamHeaders,
+                  body: JSON.stringify(upstreamBody),
+                  signal: abortController.signal,
+                }, egressState);
+                consumedErrorText = null;
 
-              // Still spent. Record with this response's own Retry-After so the
-              // entry leaves rotation for the real reset window.
-              recordEgressFailure(egressState, {
-                reason: "allowance 429",
-                cooldownMs: retryAfterMs(upstreamRes) ?? poolState.cooldownMs * 4,
-              });
-            }
+                if (upstreamRes.status !== 429) break;
 
-            if (upstreamRes.status === 429) {
-              console.warn(
-                `[opencode-free-bridge] All ${tried.size} pooled egress(es) refused this request; exhausted the pool, returning 429`
-              );
+                // The next entry can answer a different 429 kind (a busy model
+                // after a spent IP). Classify before parking it as spent.
+                let retryBody = "";
+                try {
+                  retryBody = await upstreamRes.text();
+                } catch {}
+                consumedErrorText = retryBody;
+                if (classify429Body(retryBody) !== "quota") {
+                  stopNonQuota = true;
+                  break;
+                }
+
+                // Still spent. Record with this response's own Retry-After so the
+                // entry leaves rotation for the real reset window.
+                recordEgressFailure(egressState, {
+                  reason: "allowance 429",
+                  cooldownMs: retryAfterMs(upstreamRes) ?? poolState.cooldownMs * 4,
+                });
+              }
+
+              if (upstreamRes.status === 429 && !stopNonQuota) {
+                console.warn(
+                  `[opencode-free-bridge] All ${tried.size} pooled egress(es) refused this request; exhausted the pool, returning 429`
+                );
+              }
             }
           }
         }
@@ -3345,40 +3405,15 @@ function handleRequest(req, res) {
         // through to the client untouched, which also preserves its
         // Retry-After for the generic branch below.
         let quota429 = false;
-        let capacity429 = false;
         if (upstreamRes.status === 429) {
           let body429 = "";
           try {
             body429 = consumedErrorText ?? (await upstreamRes.text());
             consumedErrorText = body429;
           } catch {}
-          const type429 = (() => {
-            try {
-              const j = JSON.parse(body429);
-              return j?.error?.type || j?.type || "";
-            } catch {
-              return "";
-            }
-          })();
-          const msg429 = (() => {
-            try {
-              const j = JSON.parse(body429);
-              return j?.error?.message || j?.message || body429 || "";
-            } catch {
-              return body429 || "";
-            }
-          })();
-          if (type429 === "RateLimitError" || /endpoint is unavailable|try again/i.test(msg429)) {
-            capacity429 = true;
-          } else if (
-            type429 === "FreeUsageLimitError" ||
-            /free usage|free.?tier.*(limit|quota|allowance)|quota spent/i.test(msg429)
-          ) {
-            // Only the per-IP allowance kind enters the bounded recovery loop.
-            quota429 = true;
-          }
-          // Anything else falls through untouched. Treating every unparseable
-          // 429 as a quota refusal made diagnostic drills spend real hops.
+          // Only the per-IP allowance kind enters the bounded recovery loop.
+          // Anything else (model capacity, unparseable) falls through untouched.
+          quota429 = classify429Body(body429) === "quota";
         }
         // Diagnostic drills stage artificial 429s to exercise identity
         // healing. Spending real hops on them would both skew the drill and
@@ -3442,16 +3477,7 @@ function handleRequest(req, res) {
           // is a different upstream condition and must not trigger a hop.
           const isQuota429 = (res, text) => {
             if (!res || res.status !== 429) return false;
-            try {
-              const j = JSON.parse(text || "");
-              const type = j?.error?.type || j?.type || "";
-              const msg = j?.error?.message || j?.message || "";
-              if (type === "RateLimitError" || /endpoint is unavailable|try again/i.test(msg)) return false;
-              if (type === "FreeUsageLimitError" || /free usage|free.?tier.*(limit|quota|allowance)/i.test(msg)) return true;
-              return false;
-            } catch {
-              return false; // unparseable 429 must not spend hops blindly
-            }
+            return classify429Body(text) === "quota";
           };
 
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3714,13 +3740,13 @@ function handleRequest(req, res) {
             // (or none) `pick()` hands back the same egress and this is a no-op.
             const pooled = proxy.describe().pool;
             const canFailover = pooled && pooled.active && pooled.enabled > 1;
-            if (canFailover && egressState.egressUrl) {
+            if (canFailover && egressState.egressUrl !== null && egressState.egressUrl !== undefined) {
               proxy.markFailure(egressState.egressUrl, {
                 reason: `gate ${gateStatus}`,
                 cooldownMs: gateStatus === 429 ? (retryAfterMs(upstreamRes) ?? pooled.cooldownMs * 4) : null,
               });
               const next = proxy.pick({ exclude: egressState.egressUrl });
-              if (next.url && next.url !== egressState.egressUrl) {
+              if (next.url !== null && next.url !== undefined && next.url !== egressState.egressUrl) {
                 console.warn(
                   `[opencode-free-bridge] Gate refused egress ${
                     proxy.displayHost(egressState.egressUrl) || "direct"

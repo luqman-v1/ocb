@@ -302,9 +302,10 @@ let probeIntervalMs = PROBE_INTERVAL_MS;
 /**
  * One rotation. Resolves:
  *   { ok, changed, fromIp, toIp, error, durationMs, skipped, trigger }
- * `ok: true` guarantees the exit IP is different from when the call started.
- * `skipped` explains a refusal to even try (disabled, cooling, busy, capped).
- * `trigger` records who asked: "manual" (panel/API) or "429" (reactive).
+ * `ok: true` means the hop ran and a post-hop IP was observed; `changed` is
+ * false only when the pre-hop probe failed, so there was no address to compare
+ * against. `skipped` explains a refusal to even try (disabled, cooling, busy,
+ * capped). `trigger` records who asked: "manual" (panel/API) or "429" (reactive).
  */
 const HISTORY_LIMIT = 50;
 let history = []; // newest last; { at, ok, changed, fromIp, toIp, skipped, error, durationMs, trigger }

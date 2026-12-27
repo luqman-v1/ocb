@@ -847,9 +847,15 @@ services:
     environment:
       OPENCODE_BRIDGE_STATE_DIR: /data/state
       WARP_ROTATE_CMD: >-
-        bun -e "await fetch('http://' + (process.env.DOCKER_HOST || 'host.docker.internal') + ':2375/containers/cloudflare-warp/kill?signal=HUP', {method:'POST'})"
-    extra_hosts:            # Linux only; Docker Desktop resolves it natively
-      - "host.docker.internal:host-gateway"
+        bun -e "const r=await fetch('http://docker-socket-proxy:2375/containers/warp/restart?t=3',{method:'POST'}); if(!r.ok) process.exit(1)"
+  docker-socket-proxy:      # internal network only; no published port
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      POST: "1"             # POST is off by default in this image
+      ALLOW_RESTARTS: "1"   # allow POST /containers/<name>/restart
+      CONTAINERS: "0"       # no GET /containers/... lookups
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 ```
 
 - **Egress:** set the panel's *URL proxy* to `http://cloudflare-warp:1080`
@@ -859,14 +865,25 @@ services:
   show `warp=on` (gost auto-detects HTTP vs SOCKS per connection, so one port
   serves both).
 - **The rotate command runs inside the bridge container** (`execFile`), so a
-  host `warp-cli` is not callable. `warp-cli` exists only *inside* the warp
-  container; reach it through the Docker API instead. Simplest: publish
-  dockerd on `127.0.0.1:2375` (`DOCKER_HOST`) or mount the container's socket
-  if it is a Linux daemon, and restart the warp container as the hop —
-  `entrypoint.sh` re-registers (license key is persisted in the
-  `/var/lib/cloudflare-warp` volume) and re-connects, which allocates a fresh
-  `/64`. `POST /containers/<name>/kill?signal=HUP` restarts the main process
-  without recreating; a full `restart` works too.
+  host `warp-cli` is not callable — it exists only inside the warp container.
+  Reach the Docker API over TCP instead (`bun`'s fetch cannot use the unix
+  socket): restart the warp container as the hop and its `entrypoint.sh`
+  re-registers (license persisted in the `/var/lib/cloudflare-warp` volume)
+  and re-connects, allocating a fresh `/64`.
+  - **Recommended:** `tecnativa/docker-socket-proxy` on the same compose
+    network with **no published port**, `POST=1`, `ALLOW_RESTARTS=1`, every
+    other capability `0`, and the socket mounted read-only. `POST` is disabled
+    by default in that image (`CONTAINERS=1` alone does not allow a POST);
+    allow exactly `POST /containers/<name>/restart`. The command should check
+    `res.ok` so a refused restart fails the hop immediately instead of
+    burning the probe timeout.
+  - **Linux loopback trap:** `host.docker.internal` (`host-gateway`) resolves
+    to the compose network's gateway address, *not* to host `127.0.0.1`. A
+    `dockerd -H tcp://127.0.0.1:2375` is therefore unreachable from the
+    bridge container, and binding it to `0.0.0.0:2375` exposes the
+    unauthenticated Docker API (root-equivalent) to the host's network — do
+    not do that. Docker Desktop's `host.docker.internal` does reach host
+    services.
 - **A container does not ride the host's WARP TUN.** Container egress leaves
   through Docker's own NAT, so "direct probe = already through WARP" only holds
   when the bridge runs natively on the WARP machine. Inside a container the
@@ -905,29 +922,23 @@ invisible from your LAN and the WARP hop dead:
      `192.168.1.10:20129:20129` (narrower than `0.0.0.0`), and accept that
      everything on that network can use the bridge.
 2. **The WARP hop needs the Docker API on TCP, not the socket.** Bun's fetch
-   cannot talk to a unix socket, so `WARP_ROTATE_CMD` posts to
-   `host.docker.internal:2375`. On the CasaOS host, publish dockerd on
-   loopback with a systemd drop-in (CasaOS uses the system docker):
-
-   ```bash
-   # /etc/systemd/system/docker.service.d/99-local-api.conf
-   [Service]
-   ExecStart=
-   ExecStart=/usr/bin/dockerd -H fd:// -H tcp://127.0.0.1:2375 --containerd=/run/containerd/containerd.sock
-   ```
-
-   `systemctl daemon-reload && systemctl restart docker` (CasaOS containers
-   with `restart: unless-stopped` come back on their own). Loopback-only, so
-   it is reachable from the host itself and, through `host-gateway`, from the
-   bridge container. The safer alternative is a
+   cannot talk to a unix socket. Run a
    [`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy)
-   limited to `CONTAINERS=1`, pointed at by `DOCKER_HOST`.
+   on the same compose network (no published port) with `POST=1`,
+   `ALLOW_RESTARTS=1`, everything else `0`, and the Docker socket mounted
+   read-only; point `WARP_ROTATE_CMD` at
+   `http://docker-socket-proxy:2375/containers/<name>/restart?t=3` (POST) and
+   exit non-zero when `res.ok` is false. Do not rely on
+   `host.docker.internal`: on Linux it is the compose network gateway, not
+   host loopback, so a dockerd bound to `127.0.0.1:2375` is unreachable from
+   the bridge container, and binding it to `0.0.0.0:2375` exposes the
+   unauthenticated Docker API (root on the host) to your network.
 3. **If a WARP sidecar already runs on the CasaOS host** (the common
    `caomingjun/warp` app), do not install a second one: drop the `warp`
    service from the compose, point the bridge's egress at the existing one
    (`http://<host-lan-ip>:1080` if its gost port is published, or the
    container name if you move it into the same compose project), and keep the
-   `WARP_ROTATE_CMD` container name matching (`/containers/<name>/kill`).
+   `WARP_ROTATE_CMD` container name matching (`/containers/<name>/restart`).
 4. **App metadata.** CasaOS reads port and icon info from `x-casaos` labels
    for its dashboard tiles; without them the app still runs and the UI lists
    it, just without a clickable web-UI link. Open the panel manually at

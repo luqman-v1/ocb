@@ -1476,7 +1476,7 @@ function evaluateDescriptionCall(source, fnName, argsText, vars) {
  * preceded by an early return that tests the flag, so the gate is read from
  * the source rather than guessed from a tool name.
  */
-function flagGateBetween(source, from, to) {
+function guardConditionBetween(source, from, to) {
   // The guard sits inside the same `transform` callback, right before the
   // registration. Searching the whole file would pick up an unrelated early
   // return, so the window starts at the callback that owns the registration
@@ -1486,7 +1486,12 @@ function flagGateBetween(source, from, to) {
   const window = source.slice(start, from);
   const guards = [...window.matchAll(/if\s*\(([\s\S]{0,160}?)\)\s*return/g)];
   if (guards.length === 0) return null;
-  const condition = guards[guards.length - 1][1];
+  return guards[guards.length - 1][1];
+}
+
+function flagGateBetween(source, from, to) {
+  const condition = guardConditionBetween(source, from, to);
+  if (!condition) return null;
   const current = condition.match(/flags\.current\(\)\.([a-z_]+)\.enabled/);
   if (current) return current[1];
   const flagCall = condition.match(/Flag\.enabled\(\s*"([a-z_]+)"\s*\)/);
@@ -1499,6 +1504,112 @@ function flagGateBetween(source, from, to) {
     if (closure) return closure[1];
   }
   return null;
+}
+
+// Tiny boolean evaluator for a flag helper body after its flag references have
+// been replaced with true/false (the helper only uses !, &&, || and parens).
+function evalGateBooleans(expr) {
+  const compact = String(expr).replace(/\s+/g, "");
+  const tokens = compact.match(/true|false|!|&&|\|\||\(|\)/g);
+  if (!tokens || tokens.join("") !== compact) return null;
+  let i = 0;
+  const parseAtom = () => {
+    if (tokens[i] === "(") {
+      i++;
+      const v = parseOr();
+      if (tokens[i] !== ")") throw new Error("unbalanced");
+      i++;
+      return v;
+    }
+    const t = tokens[i++];
+    if (t !== "true" && t !== "false") throw new Error("token");
+    return t === "true";
+  };
+  const parseNot = () => {
+    if (tokens[i] === "!") {
+      i++;
+      return !parseNot();
+    }
+    return parseAtom();
+  };
+  const parseAnd = () => {
+    let v = parseNot();
+    while (tokens[i] === "&&") {
+      i++;
+      const r = parseNot();
+      v = v && r;
+    }
+    return v;
+  };
+  const parseOr = () => {
+    let v = parseAnd();
+    while (tokens[i] === "||") {
+      i++;
+      const r = parseAnd();
+      v = v || r;
+    }
+    return v;
+  };
+  try {
+    const value = parseOr();
+    return i === tokens.length ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluate a guard that calls a flag helper (`if (!waitOffered(flags)) return`)
+ * against the release's flag values. The helper may live in another fetched
+ * source file (`wait-guidance.ts`); without resolving it, the tool behind the
+ * guard counted as unconditional and shipped in the wire profile (`wait`).
+ */
+function evaluateFlagGuardCall(condition, source, files, flags) {
+  if (!flags) return null;
+  const call = String(condition).match(/^\s*!\s*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*$/);
+  if (!call) return null;
+  const fn = call[1];
+  const declRe = new RegExp(
+    `(?:export\\s+)?const\\s+${fn}\\s*=\\s*(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*(?::[^=]+)?=>\\s*`
+  );
+  const texts = [source, ...Object.values(files || {}).filter((v) => typeof v === "string")];
+  for (const text of texts) {
+    const m = text.match(declRe);
+    if (!m) continue;
+    let at = m.index + m[0].length;
+    while (/\s/.test(text[at] || "")) at++;
+    let body = "";
+    if (text[at] === "{") {
+      body = readBalanced(text, at) || "";
+    } else {
+      const rest = text.slice(at);
+      const end = rest.indexOf("\n");
+      body = end >= 0 ? rest.slice(0, end) : rest;
+    }
+    if (!body) continue;
+    const retMatch = body.match(/return\s+([^\n;]+)/);
+    let expr = retMatch ? retMatch[1] : body;
+    const aliasMatch = body.match(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*flags\.current\(\)/);
+    if (aliasMatch) {
+      expr = expr.replace(
+        new RegExp(`${aliasMatch[1]}\\.([a-z_]+)\\.enabled`, "g"),
+        (_, k) => String(Boolean(flags.enabled[k]))
+      );
+    }
+    expr = expr.replace(/flags\.current\(\)\.([a-z_]+)\.enabled/g, (_, k) => String(Boolean(flags.enabled[k])));
+    const value = evalGateBooleans(expr);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function flagGateDisabled(source, from, to, files, flags) {
+  if (!flags) return false;
+  const simple = flagGateBetween(source, from, to);
+  if (simple) return flags.enabled[simple] === false;
+  const condition = guardConditionBetween(source, from, to);
+  if (!condition) return false;
+  return evaluateFlagGuardCall(condition, source, files, flags) === false;
 }
 
 /**
@@ -1569,6 +1680,12 @@ function extractToolFromSource(source, fallbackName) {
       }
     }
   }
+  // `description: DESCRIPTION` imported from a sibling .txt (`patch`): report
+  // the reference so the refresh fetches the file, instead of falling through
+  // to the add-block scan and picking up the nested Code Mode description.
+  if ((!description || description.length < 20) && descExpr && txtImport && descExpr.trim() === txtImport[1]) {
+    return { name, description: null, descriptionFile: txtImport[2], descriptionVar: txtImport[1], parameters: null };
+  }
   if (!description || description.length < 20) {
     const builderMatch = source.match(
       /const\s+description\s*=\s*(?:\([^)]*\)\s*=>\s*)?\[([\s\S]*?)\]\.join\(\s*(?:"([^"]*)"|'([^']*)')\s*\)/m
@@ -1606,20 +1723,16 @@ function extractToolFromSource(source, fallbackName) {
     }
   }
   if (!description || description.length < 20) {
-    const addBlock0 = source.match(/editor\.add\(\{([\s\S]*?)\binput\s*:/);
-    if (addBlock0) {
-      const descMatch0 = addBlock0[1].match(
-        /description\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/
-      );
-      if (descMatch0) {
-        description =
-          descMatch0[1] !== undefined
-            ? unescapeLiteral(descMatch0[1])
-            : interpolateTemplate(
-                unescapeLiteral(descMatch0[2] !== undefined ? descMatch0[2] : descMatch0[3] || ""),
-                vars
-              );
-      }
+    // Top-level `description` entry of the registration only: the first
+    // `description:` in the add block can belong to the nested Code Mode
+    // options object (`patch`), which is not the wire description.
+    const addAt = source.search(/editor\.add\(\s*\{/);
+    if (addAt >= 0) {
+      const braceAt = source.indexOf("{", addAt);
+      const addBody = readBalanced(source, braceAt);
+      const descLiteral = registrationEntry(addBody ? { body: addBody } : null, "description");
+      const lit = descLiteral !== null && descLiteral !== undefined ? readStringLiteral(descLiteral) : null;
+      if (lit !== null && lit.length >= 20) description = interpolateTemplate(lit, vars);
     }
   }
   if ((!description || description.length < 20) && txtImport) {
@@ -2230,8 +2343,7 @@ function extractRecipe(files = {}) {
     if (typeof source !== "string") continue;
     const block = activeRegistration(source);
     if (!block) continue;
-    const gate = flagGateBetween(source, block.index, block.index + block.body.length);
-    if (gate && flags && flags.enabled[gate] === false) {
+    if (flagGateDisabled(source, block.index, block.index + block.body.length, files, flags)) {
       const literal = (block.body.match(/name:\s*"([a-z][a-z0-9_-]*)"/i) || [])[1];
       const exported = (source.match(/export\s+const\s+name\s*=\s*"([a-z][a-z0-9_-]*)"/i) || [])[1];
       const shorthand = /^\s*name\s*,/m.test(block.body) || /name:\s*name\b/.test(block.body);
@@ -2670,6 +2782,7 @@ async function refresh({ force = false, recheck = false } = {}) {
           );
           for (const item of refSettled) {
             if (item.status === "fulfilled") fetchedFiles[item.value[0]] = item.value[1];
+            else if (!(item.reason && item.reason.status === 404)) failedTransiently = true;
           }
         }
 
@@ -2696,7 +2809,10 @@ async function refresh({ force = false, recheck = false } = {}) {
             }
           );
           for (const item of txtSettled) {
-            if (item.status !== "fulfilled") continue;
+            if (item.status !== "fulfilled") {
+              if (!(item.reason && item.reason.status === 404)) failedTransiently = true;
+              continue;
+            }
             const [t, text] = item.value;
             const src = fetchedFiles[t.key];
             if (typeof src !== "string") continue;

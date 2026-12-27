@@ -696,6 +696,13 @@ function describeEntry(entry, now = Date.now()) {
     id: entry.id,
     label: entry.label,
     host: entry.direct ? "direct" : displayHost(entry.url),
+    // Credential-free full URL so the panel editor can round-trip an entry
+    // (`host:port` alone is not a valid proxy URL). `hasCredentials` tells the
+    // panel to send keepCredentials for lines it did not edit, so saving an
+    // unrelated field does not drop the stored userinfo.
+    url: entry.direct ? "" : usageKey(entry.url),
+    direct: Boolean(entry.direct),
+    hasCredentials: !entry.direct && usageKey(entry.url) !== entry.url,
     enabled: entry.enabled,
     weight: entry.weight,
     state: !entry.enabled ? "disabled" : cooling ? "cooling" : "ready",
@@ -835,7 +842,18 @@ function setPool(raw) {
   const spec = Array.isArray(raw) ? { entries: raw } : raw && typeof raw === "object" ? raw : null;
   if (!spec) return { ok: false, error: "Format pool tidak valid." };
 
-  const source = Array.isArray(spec.entries) ? spec.entries : [];
+  const rawEntries = Array.isArray(spec.entries) ? spec.entries : [];
+  // `keepCredentials` comes from the panel for a line it round-tripped
+  // untouched: the panel only ever sees credential-free URLs, so without this
+  // saving an unrelated edit (a weight, the strategy) would silently drop the
+  // stored proxy credentials. Only an exact credential-free match reuses them.
+  const source = rawEntries.map((item) => {
+    if (!item || typeof item !== "object" || !item.keepCredentials) return item;
+    const label = String(item.label == null ? "" : item.label).trim();
+    const url = String(item.url ?? "").trim();
+    const existing = pool.entries.find((e) => e.label === label && e.url && usageKey(e.url) === url);
+    return existing ? { ...item, url: existing.url } : item;
+  });
   const entries = [];
   const errors = [];
   source.forEach((item, index) => {
@@ -910,7 +928,10 @@ function withProxy(init, egressUrl = null) {
 
 /** fetch() through the resolved egress. The single egress entry point. */
 function netFetch(url, init, egressUrl = null) {
-  const metering = shouldMeter(egressUrl);
+  // Resolve the egress once: withProxy() and the meters must agree on which
+  // entry carried the request, and `pick()` may be random per call.
+  const target = egressUrl === null || egressUrl === undefined ? pick().url : egressUrl;
+  const metering = shouldMeter(target);
   const body = init?.body;
   const requestBytes =
     typeof body === "string"
@@ -918,8 +939,8 @@ function netFetch(url, init, egressUrl = null) {
       : body && body.byteLength
         ? body.byteLength
         : 0;
-  return fetch(url, withProxy(init, egressUrl)).then((res) => {
-    if (metering) recordUsage(egressUrl, requestBytes, 0, { ok: res.ok && res.status < 400 });
+  return fetch(url, withProxy(init, target)).then((res) => {
+    if (metering) recordUsage(target, requestBytes, 0, { ok: res.ok && res.status < 400 });
     // Count response bytes as the stream is read: the response is always SSE
     // here, so wrapping the reader catches every payload without buffering it.
     if (metering && res.body && typeof res.body.getReader === "function") {
@@ -934,7 +955,7 @@ function netFetch(url, init, egressUrl = null) {
           origRead().then((chunk) => {
             if (chunk && chunk.value && chunk.value.byteLength) {
               loadUsage();
-              const e = usageEntry(usageKey(egressUrl));
+              const e = usageEntry(usageKey(target));
               e.responseBytes += chunk.value.byteLength;
               persistUsage();
             }
@@ -1236,10 +1257,12 @@ async function recoveryProbeTick() {
     if (before) before.cooldownUntil = now + RECOVERY_PROBE_INTERVAL_MS; // hold position during probe
     const probeUrl = process.env.OPENCODE_MODELS_URL || "https://opencode.ai/inference/v1/models";
     try {
+      // Pass entry.url exactly: `""` is the direct entry, and turning it into
+      // null would let withProxy() pick some other pooled proxy for the probe.
       const res = await netFetch(probeUrl, {
         headers: { Authorization: "Bearer public" },
         signal: AbortSignal.timeout(10_000),
-      }, entry.url || null);
+      }, entry.url);
       if (res.status === 200) {
         console.log(
           `[opencode-free-bridge] Priority egress ${displayHost(entry.url) || "direct"} recovered (probe 200); returning to top of pool`

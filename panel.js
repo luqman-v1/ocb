@@ -619,6 +619,19 @@ function renderPool(pool) {
   list.hidden = false;
 }
 
+let poolEditorMeta = {};
+
+function rememberPoolMeta(pool) {
+  const next = {};
+  for (const entry of (pool && pool.entries) || []) {
+    next[entry.label || entry.id] = {
+      url: entry.direct ? "direct" : entry.url || (entry.host ? "http://" + entry.host : ""),
+      hasCredentials: Boolean(entry.hasCredentials),
+    };
+  }
+  poolEditorMeta = next;
+}
+
 /**
  * Parse the textarea into entries. One per line; label=url or a bare URL.
  * Validation happens on the server, which already owns the URL rules, so this
@@ -631,18 +644,30 @@ function readPoolInput() {
     .filter(Boolean)
     .map((line) => {
       const eq = line.indexOf("=");
-      if (eq > 0 && !line.slice(0, eq).includes("/")) {
-        return { label: line.slice(0, eq).trim(), url: line.slice(eq + 1).trim() };
-      }
-      return { url: line };
+      const label = eq > 0 && !line.slice(0, eq).includes("/") ? line.slice(0, eq).trim() : "";
+      const urlPart = label ? line.slice(eq + 1).trim() : line;
+      if (/^direct$/i.test(urlPart)) return { ...(label ? { label } : {}), direct: true, url: "" };
+      const entry = { ...(label ? { label } : {}), url: urlPart };
+      const meta = label ? poolEditorMeta[label] : null;
+      if (meta && meta.hasCredentials && meta.url === urlPart) entry.keepCredentials = true;
+      return entry;
     });
 }
 
 function poolEntriesToText(pool) {
   const entries = Array.isArray(pool?.entries) ? pool.entries : [];
   return entries
-    .map((entry) => (entry.label && entry.label !== entry.id ? entry.label + "=" : "") + (entry.host || ""))
+    .map((entry) => {
+      const label = entry.label || entry.id || "";
+      const value = entry.direct ? "direct" : entry.url || (entry.host ? "http://" + entry.host : "");
+      return (label ? label + "=" : "") + value;
+    })
     .join("\\n");
+}
+
+function applyPoolEditor(poolState) {
+  rememberPoolMeta(poolState);
+  $("pool-entries").value = poolEntriesToText(poolState);
 }
 
 async function readJson(res) {
@@ -657,10 +682,10 @@ async function load() {
     renderStatus(state);
 
     // Prefill the pool editor from the live config so an operator can edit an
-    // existing entry instead of retyping it. Host:port is enough to identify an
-    // entry; credentials never round-trip through the panel.
+    // existing entry instead of retyping it. The URLs are credential-free;
+    // lines left untouched carry keepCredentials so saving preserves them.
     const poolState = state.pool || {};
-    $("pool-entries").value = poolEntriesToText(poolState);
+    applyPoolEditor(poolState);
     // Reset the select first: an unknown strategy from a newer release must
     // not leave the select stuck on a stale option, and an existing selection
     // survives because setting an invalid value makes .value empty.
@@ -781,12 +806,14 @@ function showRotReport(nodes) {
 
 function renderRotator(rot) {
   const state = rot || {};
-  rotSaveBtn.disabled = locked || state.locked;
+  // "locked" belongs to the proxy panel (UPSTREAM_PROXY_URL): an env-locked
+  // proxy does not lock the rotator, which has its own state.locked.
+  rotSaveBtn.disabled = state.locked;
   rotClearWrap.hidden = !state.commandConfigured;
   if (!state.commandConfigured) rotClearCommand.checked = false;
   rotClearControlWrap.hidden = !state.controlConfigured;
   if (!state.controlConfigured) rotClearControl.checked = false;
-  rotHopBtn.disabled = locked || state.locked || state.busy || !state.enabled;
+  rotHopBtn.disabled = state.locked || state.busy || !state.enabled;
   const status = $("rot-status");
   status.dataset.state = state.enabled ? (state.coolingForMs > 0 ? "cooling" : "ok") : "off";
   const bits = [];
@@ -933,6 +960,7 @@ $("pool-save").addEventListener("click", async () => {
       strategy: $("pool-strategy").value,
     });
     renderStatus(state);
+    applyPoolEditor(state.pool);
     showPoolReport([
       line(
         "Pool aktif: " + state.pool.enabled + "/" + state.pool.size + " entri, strategi " + state.pool.strategy + ".",
