@@ -534,6 +534,18 @@ function activeEntries() {
   return pool.entries.filter((e) => e.enabled);
 }
 
+/**
+ * The first enabled entry — the pool's preferred egress and the one a
+ * last-resort rotation renews. Internal only: `url` may carry credentials, so
+ * this must never be serialised into /health or the panel (describeEntry is
+ * the credential-free view).
+ */
+function preferredEntry() {
+  const entry = activeEntries()[0];
+  if (!entry) return null;
+  return { url: entry.url, id: entry.id, label: entry.label, direct: entry.direct };
+}
+
 function isCooling(url, now = Date.now()) {
   const h = health.get(keyOf(url));
   return Boolean(h && h.cooldownUntil > now);
@@ -1182,7 +1194,7 @@ async function probeExitIp(proxyUrl, timeoutMs) {
 }
 
 /**
- * Priority-failover recovery watchdog.
+ * Sticky-failover (`failover` / `priority-failover`) recovery watchdog.
  *
  * Config order is priority. When a high-priority egress (the renewable phone
  * IP) is parked by a 429 and lower-priority entries are serving, a plain
@@ -1216,34 +1228,45 @@ const exitIpByKey = new Map();
 let recoveryProbeBusy = false;
 async function recoveryProbeTick() {
   if (recoveryProbeBusy) return;
-  if (pool.strategy !== "priority-failover" || pool.entries.length === 0) return;
+  // Both sticky strategies return to the top entry the moment it looks
+  // healthy, so both benefit from the watchdog. Round-robin/random spread
+  // load anyway and gain nothing from proactively resurrecting a parked entry.
+  if (pool.strategy !== "priority-failover" && pool.strategy !== "failover") return;
+  if (pool.entries.length === 0) return;
   recoveryProbeBusy = true;
   const now = Date.now();
   try {
     const active = activeEntries();
-    // Address rotation outranks the cooldown clock: check the highest-priority
-    // parked entry whose exit address is still worth re-reading. One probe per
-    // tick, so the cost is a single trace request per minute at worst.
-    const parked = active.find((e) => {
+    // Address rotation outranks the cooldown clock: ping EVERY parked
+    // entry's exit address (one cdn-cgi/trace per entry per tick). A trace
+    // call spends no inference allowance — it only answers "is this tunnel
+    // still leaving through the address that earned the cooldown?" — so
+    // checking all entries costs seconds, while a models/inference ping
+    // would prove nothing about quota (models answers 200 on a spent IP)
+    // or burn a healthy IP's allowance. A changed address clears that
+    // entry's cooldown; unchanged entries stay parked until Retry-After.
+    const parked = active.filter((e) => {
       const h = health.get(keyOf(e.url));
       return h && h.cooldownUntil > now;
     });
-    if (parked) {
-      const key = keyOf(parked.url);
+    let cleared = false;
+    for (const entry of parked) {
+      const key = keyOf(entry.url);
       const seen = exitIpByKey.get(key);
-      const exit = await probeExitIp(parked.url || null, 8_000);
-      if (exit && exit.ip) {
-        if (seen && seen !== exit.ip) {
-          console.log(
-            `[opencode-free-bridge] Egress ${displayHost(parked.url) || "direct"} rotated ${seen} -> ${exit.ip}; clearing the cooldown that IP earned`
-          );
-          exitIpByKey.set(key, exit.ip);
-          markSuccess(parked.url);
-          return;
-        }
-        if (!seen) exitIpByKey.set(key, exit.ip);
+      const exit = await probeExitIp(entry.url || null, 8_000);
+      if (!exit || !exit.ip) continue;
+      if (seen && seen !== exit.ip) {
+        console.log(
+          `[opencode-free-bridge] Egress ${displayHost(entry.url) || "direct"} rotated ${seen} -> ${exit.ip}; clearing the cooldown that IP earned`
+        );
+        exitIpByKey.set(key, exit.ip);
+        markSuccess(entry.url);
+        cleared = true;
+      } else if (!seen) {
+        exitIpByKey.set(key, exit.ip);
       }
     }
+    if (cleared) return;
     // Walk the pool in priority order and probe the first entry whose
     // cooldown has fully elapsed. One probe per tick keeps the cost at one
     // models call per minute, worst case.
@@ -1293,6 +1316,7 @@ module.exports = {
   displayHost,
   getProxyUrl,
   getPool: () => pool.entries.slice(),
+  preferredEntry,
   describe,
   setProxyUrl,
   setPool,

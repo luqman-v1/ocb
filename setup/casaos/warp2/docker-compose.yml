@@ -1,0 +1,59 @@
+name: warp2_casaos
+services:
+    warp2:
+        cap_add:
+            - NET_ADMIN
+            - MKNOD
+            - AUDIT_WRITE
+        container_name: warp2
+        device_cgroup_rules:
+            - c 10:200 rwm
+        deploy:
+            resources:
+                limits:
+                    memory: "805306368"
+        environment:
+            GOST_ARGS: "-L :1080"
+            WARP_SLEEP: "3"
+        healthcheck:
+            test:
+                - CMD-SHELL
+                - curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on || curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=
+            interval: 30s
+            timeout: 10s
+            retries: 3
+            start_period: 60s
+        hostname: warp2
+        image: caomingjun/warp:latest
+        init: true
+        labels:
+            icon: https://icon.casaos.io/main/all/cloudflare-warp.png
+        networks:
+            ocbnet: null
+        restart: unless-stopped
+        sysctls:
+            net.ipv4.conf.all.src_valid_mark: "1"
+            net.ipv6.conf.all.disable_ipv6: "0"
+        volumes:
+            - type: bind
+              source: /opt/ocb/warp2-data
+              target: /var/lib/cloudflare-warp
+networks:
+    ocbnet:
+        name: ocbnet
+        external: true
+    default:
+        name: warp2_casaos_default
+x-casaos:
+    author: self
+    category: self
+    hostname: ""
+    icon: https://icon.casaos.io/main/all/cloudflare-warp.png
+    index: /
+    is_uncontrolled: false
+    port_map: ""
+    scheme: http
+    store_app_id: warp2_casaos
+    title:
+        custom: ""
+        en_us: warp2

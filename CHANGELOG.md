@@ -1,4 +1,19 @@
 # Changelog
+## [2.7.14] — 2026-12-30
+
+### Added
+
+- `setup/` folder: reproducible triple-egress deployment (warp1 → warp2 → tor in one bridge process) with `docker-compose.yml`, `.env.example`, CasaOS app definitions + tile registration script for `warp2`/`ocb-tor`, a read-only `verify.sh`, and a README covering pool walk, watchdog, last-resort rotation, and egress-independence checks.
+
+### Changed
+
+- Pool-exhausted rotation: when every entry of a ≥2-entry pool is parked, the rotator is no longer skipped entirely — it renews the preferred (first) entry via `proxy.preferredEntry()` and the retry leaves through it. While any entry is ready the pool walk still owns failover.
+- Recovery watchdog now trace-pings **every** parked entry once a minute (previously only the highest-priority one) and also runs under plain `failover`, not only `priority-failover`. A changed exit IP un-parks that entry immediately; a trace ping spends no inference allowance and proves nothing about quota is deliberately avoided in favour of the real `Retry-After`.
+
+### Fixed
+
+- Quota-recovery resends passed the egress URL string where `egressFetch` expects the live egress state object, so `state.egressUrl` read as `undefined` and the pool silently re-picked an egress on every resend. Invisible for single/direct egress; wrong for pools and for post-rotation retries, which must leave through the renewed entry.
+
 ## [2.7.13] — 2026-12-28
 
 ### Fixed

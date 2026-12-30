@@ -359,6 +359,65 @@ describe("429 → egress rotation → retry (server flow)", () => {
     rotator.__setProbeImpl(null);
   });
 
+  it("pool exhausted: rotator renews the preferred entry and the retry leaves through it", async () => {
+    // Both tunnels are spent, so the pool walk has nothing healthy left. The
+    // rotator is the last resort: it restarts the FIRST entry's tunnel
+    // (preferred), the exit-IP probe rides that entry, and the successful
+    // retry leaves through it — the client never sees the 429.
+    fs.writeFileSync(
+      path.join(stateDir, "rotator.json"),
+      JSON.stringify({
+        command: process.platform === "win32" ? "cmd /c exit 0" : "true",
+        timeoutMs: 3000,
+        cooldownMs: 1000,
+      })
+    );
+    const saved = proxy.setPool({
+      entries: ["http://first:1", "http://second:2"],
+      strategy: "failover",
+      cooldownMs: 60000,
+    });
+    assert.equal(saved.ok, true);
+    proxy.resetHealth();
+
+    const usedEgress = [];
+    let firstHits = 0;
+    mockFetchImpl = async (_url, init) => {
+      const egress = init?.proxy || "direct";
+      usedEgress.push(egress);
+      if (egress === "http://first:1") {
+        firstHits += 1;
+        if (firstHits === 1) return UP429();
+        return { ok: true, status: 200, body: sse(OK_SSE) };
+      }
+      return UP429();
+    };
+    const probeEgress = [];
+    let probeN = 0;
+    rotator.__setProbeImpl(async (_url, _timeout, egressUrl) => {
+      probeEgress.push(egressUrl);
+      return { ip: `203.0.113.${40 + probeN++}`, error: null };
+    });
+    try {
+      const res = await httpRequest(port, "POST", "/v1/chat/completions", {
+        model: "big-pickle",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      });
+      assert.equal(res.status, 200, "post-rotation retry through the renewed entry succeeds");
+      assert.equal(rotator.describe().rotations, 1, "exactly one last-resort rotation");
+      assert.ok(probeEgress.length >= 2, "pre/post-hop probes ran");
+      for (const egressUrl of probeEgress) {
+        assert.equal(egressUrl, "http://first:1", "probe rode the preferred entry being renewed");
+      }
+      assert.equal(usedEgress[usedEgress.length - 1], "http://first:1", "retry left through the renewed entry");
+    } finally {
+      rotator.__setProbeImpl(null);
+      proxy.setPool({ entries: [] });
+      proxy.resetHealth();
+    }
+  });
+
   it("with a single proxy configured, the probe rides that proxy (not direct)", async () => {
     const flag = path.join(stateDir, "hopped4");
     try { fs.unlinkSync(flag); } catch {}

@@ -1,0 +1,221 @@
+# Deployment example: opencode-free-bridge with THREE independent egresses
+# in ONE bridge process — warp1 (preferred) -> warp2 (reserve) -> tor
+# (last reserve). On a quota 429 the SAME client request walks to the next
+# egress in-process; the client never sees the 429 while any entry is ready.
+# Only when every entry is parked does the rotator renew the preferred
+# entry (warp1) as a last resort.
+#
+#   cp setup/docker-compose.yml docker-compose.yml   # edit the .env first
+#   docker compose up -d
+#
+# The bridge publishes on 127.0.0.1 only: it has no authentication (the API
+# key is the literal string "public"), so 0.0.0.0 would expose an open relay
+# to the LAN.
+#
+# Why three tunnels and not three bridge processes: the free allowance is
+# per egress IP, so a second bridge on the same IP adds nothing, and two
+# processes would race on proxy.json / pool-health.json / rotator.json.
+# One process, a pool of egresses, owns failover cleanly.
+
+services:
+  bridge:
+    image: ghcr.io/luqman-v1/ocb:${OCB_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      warp:
+        condition: service_healthy
+      warp2:
+        condition: service_healthy
+      tor:
+        condition: service_started
+    environment:
+      PORT: "20129"
+      HOST: "0.0.0.0"
+      OPENCODE_CACHE_DIR: /data/cache
+      # The panel writes the egress pool and rotator config here. Without
+      # this volume the settings are lost on every `docker compose up -d`
+      # recreate (the container FS is ephemeral).
+      OPENCODE_BRIDGE_STATE_DIR: /data/state
+      # The image is the unit of deployment: an in-place self-update would
+      # be reverted by the next pull. Upgrade by pulling a newer tag
+      # (docker compose pull && docker compose up -d).
+      AUTO_UPDATE: "0"
+      # Smooth triple-egress pool, preferred first. Setting the pool via
+      # env locks panel pool edits (like UPSTREAM_PROXY_URL); to edit pools
+      # in the panel instead, delete these two lines and POST the pool to
+      # /api/proxy (priority-failover keeps burning warp1 first).
+      UPSTREAM_PROXY_POOL: "warp1=http://warp:1080,warp2=http://warp2:1080,tor=http://tor:8118"
+      UPSTREAM_PROXY_STRATEGY: "priority-failover"
+      # Reactive WARP hop (rotator), LAST RESORT only: when every pool entry
+      # is parked, the bridge restarts the preferred entry's sidecar through
+      # the Docker API; its entrypoint re-registers (license persisted in
+      # the warp-state volume) and reconnects, which allocates a fresh WARP
+      # /64 (MASQUE). The command MUST restart the first pool entry's tunnel
+      # (`warp` here): the rotator polls the exit IP through that entry and
+      # retries through it. While any entry is ready the pool walk owns
+      # failover and the rotator stays out of the way.
+      #
+      # This needs the Docker API reachable WITHOUT the socket (Bun's fetch
+      # has no unix-socket support). The docker-socket-proxy service below
+      # is internal-only (no published port) and allows exactly one write:
+      # POST /containers/.../restart. On Linux host.docker.internal is the
+      # bridge gateway, NOT host loopback, so a dockerd bound to 127.0.0.1:
+      # 2375 is unreachable from here; binding it to 0.0.0.0 would expose
+      # the unauthenticated Docker API to the host's network. Check res.ok
+      # so a refused restart fails the hop instead of burning the timeout.
+      WARP_ROTATE_CMD: >-
+        bun -e "const r=await fetch('http://docker-socket-proxy:2375/containers/warp/restart?t=3',{method:'POST'}); if(!r.ok) process.exit(1)"
+    volumes:
+      - bridge-cache:/data/cache
+      - bridge-state:/data/state
+    ports:
+      - "127.0.0.1:20129:20129"
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||'20129')+'/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Docker API proxy for the WARP hop. Internal network only (no ports), and
+  # only POST restarts are allowed: GET container endpoints, start/stop,
+  # exec and everything else stay closed. Mount the socket read-only.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      POST: "1"
+      ALLOW_RESTARTS: "1"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      CONTAINERS: "0"
+      DISABLE_IPV6: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      INFO: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PING: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VERSION: "0"
+      VOLUMES: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    security_opt:
+      - no-new-privileges:true
+
+  # Preferred egress: WARP tunnel fronting an HTTP proxy. GOST (the image's
+  # default GOST_ARGS=-L :1080) serves HTTP AND SOCKS5 on the same port, so
+  # Bun's HTTP-only proxy support speaks to it directly. WARP_LICENSE_KEY
+  # optionally pins your WARP+ account (readable via `docker inspect` —
+  # keep it on a host only you control).
+  #
+  # Needs NET_ADMIN (it builds a TUN) — that is why this service drops fewer
+  # capabilities than the bridge.
+  #
+  # Force MASQUE for fresh IPv6 /64s on restart (the rotator's hop relies on
+  # it):  docker compose exec warp warp-cli tunnel protocol set MASQUE
+  # IPv4 egress is pinned per account and does NOT rotate on restart.
+  warp:
+    image: caomingjun/warp:latest
+    container_name: warp
+    restart: unless-stopped
+    environment:
+      # WARP_LICENSE_KEY: "xxxxx-xxxxx-xxxxx-xxxxx"
+      GOST_ARGS: "-L :1080"
+    volumes:
+      - warp-state:/var/lib/cloudflare-warp
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+    # The image's built-in healthcheck (5s timeout) false-alarms on small
+    # ARM hosts; give the trace probe room instead.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on || curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp="
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Second WARP tunnel = second independent egress IP and allowance. It
+  # MUST have its own state volume: sharing warp-state would put both
+  # tunnels on one registration. No rotate command targets it directly —
+  # when every entry is spent the bridge renews the preferred entry
+  # (`warp`) and retries through it; `warp2` itself is renewed by
+  # recreating the service. Leave WARP_LICENSE_KEY unset here: a fresh
+  # device registration is what guarantees a distinct egress /64.
+  warp2:
+    image: caomingjun/warp:latest
+    container_name: warp2
+    restart: unless-stopped
+    environment:
+      GOST_ARGS: "-L :1080"
+    volumes:
+      - warp2-state:/var/lib/cloudflare-warp
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on || curl -x http://127.0.0.1:1080 -fsS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace | grep -q warp="
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Third egress, last reserve: Tor via Privoxy (HTTP on 8118 — Bun's fetch
+  # refuses socks5://, so Privoxy translates SOCKS to HTTP). Tor is slower
+  # and some exits get refused upstream; when that happens the pool parks
+  # tor by cooldown and the bridge falls back to warp rotation. It is only
+  # reached when BOTH warps are out of allowance.
+  tor:
+    image: dperson/torproxy:latest
+    container_name: tor
+    restart: unless-stopped
+    environment:
+      HAProxy: "1"
+      SOCKS: "1"
+      PRIVOXY: "1"
+      TORSOCKS: "1"
+      TORPORTS: "9050:9050"
+      CONTROL_PORT: "9051"
+      PASSWORD: "${TOR_PASSWORD:-ocbtor}"
+    volumes:
+      - tor-state:/var/lib/tor
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8118/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+volumes:
+  bridge-cache:
+  bridge-state:
+  warp-state:
+  warp2-state:
+  tor-state:

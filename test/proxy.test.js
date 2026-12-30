@@ -493,6 +493,71 @@ describe("egress pool", () => {
       global.fetch = original;
     }
   });
+  it("preferredEntry returns the first enabled entry (real URL, internal only)", () => {
+    proxy.setPool({
+      entries: [
+        { id: "off", url: "http://off:9", enabled: false },
+        { id: "main", url: "http://main:1" },
+        { id: "second", url: "http://second:2" },
+      ],
+    });
+    const pref = proxy.preferredEntry();
+    assert.equal(pref.url, "http://main:1", "disabled head entry is skipped");
+    assert.equal(pref.id, "main");
+
+    proxy.setPool({ entries: [] });
+    assert.equal(proxy.preferredEntry(), null);
+  });
+
+  it("watchdog pings every parked entry and clears only the one whose exit IP rotated", async () => {
+    // Two parked WARP tunnels: a trace ping per entry per tick must notice
+    // the second tunnel's new address without un-parking the first. Strategy
+    // is plain `failover` — the watchdog is no longer priority-only.
+    if (typeof Bun === "undefined") return;
+    proxy.setPool({
+      entries: [
+        { id: "w1", url: "http://127.0.0.1:9931" },
+        { id: "w2", url: "http://127.0.0.1:9932" },
+      ],
+      strategy: "failover",
+      cooldownMs: 60_000,
+      maxCooldownMs: 1_800_000,
+    });
+    proxy.markFailure("http://127.0.0.1:9931", { reason: "allowance 429", cooldownMs: 47_000_000 });
+    proxy.markFailure("http://127.0.0.1:9932", { reason: "allowance 429", cooldownMs: 47_000_000 });
+
+    const exitByProxy = new Map([
+      ["http://127.0.0.1:9931", "203.0.113.31"],
+      ["http://127.0.0.1:9932", "203.0.113.32"],
+    ]);
+    const original = global.fetch;
+    try {
+      global.fetch = async (url, init) => {
+        if (String(url).includes("cdn-cgi/trace")) {
+          return { ok: true, text: async () => `ip=${exitByProxy.get(init?.proxy)}\n` };
+        }
+        return { ok: true, status: 200, text: async () => "" };
+      };
+      // First tick learns both addresses; nothing is cleared yet.
+      await proxy.recoveryProbeTick();
+      assert.deepEqual(
+        proxy.describe().pool.entries.map((e) => e.state),
+        ["cooling", "cooling"]
+      );
+
+      // Only w2's tunnel comes back on a fresh address.
+      exitByProxy.set("http://127.0.0.1:9932", "198.51.100.32");
+      await proxy.recoveryProbeTick();
+      assert.deepEqual(
+        proxy.describe().pool.entries.map((e) => e.state),
+        ["cooling", "ready"],
+        "the rotated second entry returns while the unrotated first stays parked"
+      );
+    } finally {
+      global.fetch = original;
+    }
+  });
+
   it("still sends through the least-cooling entry when every entry is throttled", () => {
     proxy.setPool({ entries: ["http://a:1", "http://b:2"] });
     proxy.markFailure("http://a:1", { reason: "gate 429", cooldownMs: 9000 });

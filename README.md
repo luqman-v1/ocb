@@ -733,9 +733,20 @@ passes through with upstream's `Retry-After`.
   `UPSTREAM_PROXY_URL`), `WARP_ROTATE_TIMEOUT_MS`, `WARP_ROTATE_COOLDOWN_MS`
   (default 75 000 ms between hops), `WARP_ROTATE_PROBE_URL`.
 - **Guard rails:** one rotation per request, single-flight, 20 hops/hour, and a
-  skip when a ≥2-entry pool is active (the pool walk already changes IP without
-  a hop). 403/ip-abuse refusals are never hopped on — a rotation cannot fix a
-  shape problem and hopping only prolongs an IP penalty.
+  skip while any entry of a ≥2-entry pool is still ready (the pool walk already
+  changes IP without a hop). When every pool entry is parked, the rotator is
+  the last resort: it renews the preferred (first) entry — the rotate command
+  must restart that entry's tunnel, because the exit-IP probe and the retry
+  both leave through it. The smooth dual-WARP setup is therefore one bridge
+  process fronting two tunnels (`warp` + `warp2` in
+  `docker-compose.example.yml`, `priority-failover`): the first tunnel's
+  allowance is spent first, the second stands by fresh, and a quota 429 walks
+  to it inside the same request instead of surfacing to the client. A
+  background watchdog (`failover`/`priority-failover`) pings every parked
+  entry's exit IP once a minute via `cdn-cgi/trace` — a trace call spends no
+  inference allowance, unlike a models/inference ping, which cannot prove
+  quota either way. 403/ip-abuse refusals are never hopped on — a rotation
+  cannot fix a shape problem and hopping only prolongs an IP penalty.
 - **History:** every attempt — hop, command failure, and skip with its reason —
   is kept in memory (last 50), exposed as `history` in `GET /api/rotator`, and
   drawn under the rotator form in the panel (newest first, `manual` vs `429`

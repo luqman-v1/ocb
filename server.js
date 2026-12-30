@@ -669,8 +669,12 @@ function classify429Body(text) {
  *   - rotator disabled (no command configured) → no-op, caller answers 429;
  *   - cooling / busy / hourly-capped → skipped, same as disabled;
  *   - client already gone → a rotation would serve nobody;
- *   - pool has ≥2 enabled entries → the pool walk below already tries other
- *     addresses; a rotation would double-spend the same allowance budget.
+ *   - pool has ≥2 enabled entries and at least one is still ready → the pool
+ *     walk owns failover; a rotation would double-spend the same budget.
+ *     Only when EVERY entry is parked (pool exhausted for this request) does
+ *     the rotator become the last resort: it renews the preferred (first)
+ *     entry — the operator's rotate command must restart that entry's tunnel,
+ *     because the exit-IP probe and the retry both go through it.
  *
  * Returns true only when the exit IP actually changed, so the caller knows the
  * retry left through a different address. Any failure is logged and the caller
@@ -703,21 +707,36 @@ async function maybeRotateOn429(req, res, egressState) {
   if (res.writableEnded || res.destroyed || !req.socket || req.socket.destroyed) return false;
 
   const poolState = proxy.describe().pool;
+  // Pool ≥2: the walk above already spent a request on every entry (or found
+  // them all parked). Rotating is only useful once no entry is ready, and it
+  // must renew a specific entry: the preferred (first) one, since the rotate
+  // command restarts one tunnel and the probe/retry must leave through it.
+  let targetEntry = null;
   if (poolState && poolState.active && poolState.enabled > 1) {
-    console.warn(
-      `[opencode-free-bridge] Rotator skipped on 429: pool has ${poolState.enabled} enabled egress(es); failover stays with the pool walk`
-    );
-    return false;
+    if (poolState.ready > 0) {
+      console.warn(
+        `[opencode-free-bridge] Rotator skipped on 429: pool has ${poolState.ready} ready egress(es); failover stays with the pool walk`
+      );
+      return false;
+    }
+    targetEntry = typeof proxy.preferredEntry === "function" ? proxy.preferredEntry() : null;
+    if (!targetEntry) {
+      console.warn("[opencode-free-bridge] Rotator skipped on 429: pool exhausted but no preferred entry to rotate");
+      return false;
+    }
   }
 
   console.warn(
     `[opencode-free-bridge] 429 on egress ${
       proxy.displayHost(egressState.egressUrl) || "direct"
-    }; rotating egress before retry`
+    }; rotating egress before retry` +
+      (targetEntry
+        ? ` (pool exhausted; renewing preferred entry ${targetEntry.label || proxy.displayHost(targetEntry.url) || "direct"})`
+        : "")
   );
   const result = await rotator
     .rotate({
-      egressUrl: egressState.egressUrl ?? null,
+      egressUrl: targetEntry ? targetEntry.url : (egressState.egressUrl ?? null),
       trigger: "429",
       // In the bounded recovery loop the address is known-spent: cooldown
       // paces hops whose outcome is unknown, so it would only stall a retry
@@ -736,9 +755,20 @@ async function maybeRotateOn429(req, res, egressState) {
     );
     return false;
   }
-  // The exit IP changed. The egress URL itself is unchanged (TUN mode, or a
-  // local proxy in front of the tunnel), so the pool health key is the same —
-  // clearing its cooldown is what lets the retry actually use it.
+  // The exit IP changed. In pool last-resort mode the retry must leave
+  // through the entry that was renewed, not the last entry the walk tried.
+  if (targetEntry) {
+    egressState.egress = {
+      url: targetEntry.url,
+      id: targetEntry.id || null,
+      label: targetEntry.label || null,
+      source: targetEntry.direct ? "direct" : "pool",
+    };
+    egressState.egressUrl = targetEntry.url;
+  }
+  // The egress URL itself is unchanged (TUN mode, or a local proxy in front of
+  // the tunnel), so the pool health key is the same — clearing its cooldown
+  // is what lets the retry actually use it.
   proxy.markSuccess(egressState.egressUrl);
   return true;
 }
@@ -3444,7 +3474,13 @@ function handleRequest(req, res) {
             err?.code === "ECONNRESET" || err?.code === "ECONNREFUSED" ||
             err?.code === "ConnectionRefused" || /timed out|aborted/i.test(String(err?.message || ""));
 
-          const resend = async (egressUrl) => {
+          // Passes the live egressState OBJECT: egressFetch reads/mutates
+          // state.egressUrl (and may fail over state on a transport error).
+          // Passing the URL string instead made state.egressUrl undefined, so
+          // netFetch silently re-picked an egress per resend — invisible for
+          // single/direct egress, wrong for a pool (and for a rotation, whose
+          // whole point is retrying through the renewed entry).
+          const resend = async () => {
             // Bound every resend independently. A stalled socket through a
             // fresh WARP address otherwise blocks the loop for minutes.
             const local = new AbortController();
@@ -3458,7 +3494,7 @@ function handleRequest(req, res) {
                 headers: upstreamHeaders,
                 body: JSON.stringify(upstreamBody),
                 signal: local.signal,
-              }, egressUrl);
+              }, egressState);
               // Errors need the body to classify the refusal; capture it once so
               // both this loop and the generic error branch below can read it.
               if (!res.ok) {
@@ -3511,7 +3547,7 @@ function handleRequest(req, res) {
               console.warn(`[opencode-free-bridge] Quota 429: retry ${plainTries}/${quotaPlainRetries} on the same egress`);
               if (quotaRetryDelayMs) await sleep(quotaRetryDelayMs);
               try {
-                upstreamRes = await resend(egressState.egressUrl);
+                upstreamRes = await resend();
               } catch (err) {
                 if (isRetryableQuotaTransport(err) || /quota resend timed out/.test(String(err?.message))) {
                   console.warn(`[opencode-free-bridge] Transport "${err?.code || err?.message}" while retrying; treating as a failed attempt`);
@@ -3544,7 +3580,7 @@ function handleRequest(req, res) {
             quotaRecoveryStats.rotations += 1;
             await waitForTunnel(quotaRotationSettleMs);
             try {
-              upstreamRes = await resend(egressState.egressUrl);
+              upstreamRes = await resend();
             } catch (err) {
               if (isRetryableQuotaTransport(err) || /quota resend timed out/.test(String(err?.message))) {
                 console.warn(`[opencode-free-bridge] Transport "${err?.code || err?.message}" after rotation ${rotationsUsed}; continuing the recovery loop`);

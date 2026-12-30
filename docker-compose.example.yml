@@ -18,6 +18,8 @@ services:
     depends_on:
       warp:
         condition: service_healthy
+      warp2:
+        condition: service_healthy
     environment:
       PORT: "20129"
       HOST: "0.0.0.0"
@@ -29,12 +31,27 @@ services:
       # reverted by the next pull. Upgrade by pulling a newer tag instead
       # (docker compose pull && docker compose up -d).
       AUTO_UPDATE: "0"
-      # Reactive WARP hop (rotator): on a quota 429 the bridge restarts the
-      # warp sidecar through the Docker API; its entrypoint re-registers
-      # (license persisted in the warp-state volume) and reconnects, which
-      # allocates a fresh WARP /64. The rotator then polls the exit IP
-      # through the SAME egress (http://warp:1080, set once in the panel or
-      # pre-seed it by calling POST /api/proxy after start).
+      # Smooth dual-egress pool: ONE bridge process, TWO WARP tunnels.
+      # `warp` is the preferred (first) entry, `warp2` the reserve. With
+      # priority-failover the bridge burns warp's allowance first; on a quota
+      # 429 it parks warp for the Retry-After window and the SAME request
+      # walks to warp2 in-process — the client never sees the 429, and no
+      # second bridge process is needed (two processes would race on
+      # proxy.json / pool-health.json / rotator.json and each would 429
+      # independently instead of failing over transparently).
+      # Setting the pool via env locks panel pool edits (like
+      # UPSTREAM_PROXY_URL); to edit pools in the panel instead, delete
+      # these two lines and POST the pool to /api/proxy.
+      UPSTREAM_PROXY_POOL: "warp1=http://warp:1080,warp2=http://warp2:1080"
+      UPSTREAM_PROXY_STRATEGY: "priority-failover"
+      # Reactive WARP hop (rotator), last resort only: when EVERY pool entry
+      # is parked, the bridge restarts the preferred entry's sidecar through
+      # the Docker API; its entrypoint re-registers (license persisted in the
+      # warp-state volume) and reconnects, which allocates a fresh WARP /64.
+      # The command MUST restart the first pool entry's tunnel (`warp` here):
+      # the rotator polls the exit IP through that entry and retries through
+      # it. While any entry is ready the pool walk owns failover and the
+      # rotator stays out of the way.
       #
       # This needs the Docker API reachable WITHOUT the socket (Bun's fetch
       # has no unix-socket support). The docker-socket-proxy service below is
@@ -107,8 +124,11 @@ services:
 
   # WARP tunnel fronting an HTTP proxy. GOST (the image's default
   # GOST_ARGS=-L :1080) serves HTTP AND SOCKS5 on the same port, so Bun's
-  # HTTP-only proxy support speaks to it directly. Set the bridge's egress to
-  # http://warp:1080 once (panel → URL proxy → Simpan dan pakai).
+  # HTTP-only proxy support speaks to it directly. In this example the
+  # bridge reaches it as the pool's first entry (http://warp:1080, see
+  # UPSTREAM_PROXY_POOL above); a single-tunnel deployment can instead set
+  # that URL once in the panel (→ URL proxy → Simpan dan pakai) and delete
+  # the pool env lines.
   #
   # Needs NET_ADMIN (it builds a TUN) — that is why this service drops fewer
   # capabilities than the bridge. WARP_LICENSE_KEY optionally pins your
@@ -123,6 +143,35 @@ services:
       GOST_ARGS: "-L :1080"
     volumes:
       - warp-state:/var/lib/cloudflare-warp
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+    healthcheck:
+      test:
+        - CMD
+        - sh
+        - -c
+        - "curl -x http://127.0.0.1:1080 -fsS https://www.cloudflare.com/cdn-cgi/trace | grep -q warp=on"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  # Second WARP tunnel = second independent egress IP/allowance. It MUST
+  # have its own state volume: sharing warp-state would put both tunnels on
+  # one registration. No rotate command targets it directly — when both
+  # tunnels are spent the bridge renews the preferred entry (`warp`) and
+  # retries through it; `warp2` itself is renewed by recreating the service.
+  warp2:
+    image: caomingjun/warp:latest
+    container_name: warp2
+    restart: unless-stopped
+    environment:
+      # WARP_LICENSE_KEY: "xxxxx-xxxxx-xxxxx-xxxxx"
+      GOST_ARGS: "-L :1080"
+    volumes:
+      - warp2-state:/var/lib/cloudflare-warp
     cap_add:
       - NET_ADMIN
     sysctls:
@@ -170,4 +219,5 @@ volumes:
   bridge-cache:
   bridge-state:
   warp-state:
+  warp2-state:
   # tor-state:

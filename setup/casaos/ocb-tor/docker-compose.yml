@@ -1,0 +1,50 @@
+name: ocbtor_casaos
+services:
+    ocb-tor:
+        container_name: ocb-tor
+        deploy:
+            resources:
+                limits:
+                    memory: "805306368"
+        environment:
+            CONTROL_PORT: "9051"
+            HAProxy: "1"
+            PASSWORD: ocbtor
+            PRIVOXY: "1"
+            SOCKS: "1"
+            TORPORTS: "9050:9050"
+            TORSOCKS: "1"
+        hostname: ocb-tor
+        image: dperson/torproxy:latest
+        init: true
+        labels:
+            icon: https://icon.casaos.io/main/all/tor.png
+        networks:
+            ocbnet: null
+        restart: unless-stopped
+        volumes:
+            - type: bind
+              source: /opt/ocb/tor-data/etc
+              target: /etc/tor
+            - type: bind
+              source: /opt/ocb/tor-data/lib
+              target: /var/lib/tor
+networks:
+    ocbnet:
+        name: ocbnet
+        external: true
+    default:
+        name: ocbtor_casaos_default
+x-casaos:
+    author: self
+    category: self
+    hostname: ""
+    icon: https://icon.casaos.io/main/all/tor.png
+    index: /
+    is_uncontrolled: false
+    port_map: ""
+    scheme: http
+    store_app_id: ocbtor_casaos
+    title:
+        custom: ""
+        en_us: ocb-tor
